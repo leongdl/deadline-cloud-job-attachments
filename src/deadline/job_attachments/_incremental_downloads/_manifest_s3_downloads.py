@@ -11,12 +11,13 @@ __all__ = [
 ]
 
 from dataclasses import dataclass
-from typing import Any, Callable, DefaultDict, Optional
+from typing import Any, BinaryIO, Callable, DefaultDict, Optional
 from datetime import datetime, timezone
 import logging
 import re
 import os
 import concurrent.futures
+import sys
 from threading import Lock
 from pathlib import Path
 import posixpath
@@ -34,6 +35,8 @@ from ..download import (
     _get_num_download_workers,
     _get_new_copy_file_path,
     _ensure_paths_within_directory,
+    _open_secure_download_target,
+    _SecureDownloadTarget,
     S3_DOWNLOAD_MAX_CONCURRENCY,
 )
 from ..asset_manifests import (
@@ -259,13 +262,35 @@ def _download_manifest_and_make_paths_absolute(
         source_os_path = os.path
 
     new_manifest_paths = []
+    source_root = source_os_path.normcase(source_os_path.normpath(root_path))
+    destination_os_path = _destination_os_path()
+    # A POSIX file name may contain "\\" or ":", which a Windows destination reads as a
+    # separator or a drive, so after mapping it could leave the mapped root (for example
+    # "a\\..\\..\\x" is one POSIX component but three Windows ones). The source-format
+    # containment check cannot see that, so such paths are not mapped.
+    reject_windows_specials = (
+        path_mapping_rule_applier is not None
+        and source_os_path is posixpath
+        and destination_os_path is ntpath
+    )
 
     # Convert all the manifest paths to have absolute normalized local paths
     for manifest_path in manifest.paths:
+        relative_source_path = manifest_path.path
         manifest_path.path = source_os_path.normpath(
             source_os_path.join(root_path, manifest_path.path)
         )
         if path_mapping_rule_applier:
+            # Check containment in the source path format before mapping, so a path
+            # that escapes this root cannot be mapped through another rule.
+            if not _is_within_source_root(source_os_path, source_root, manifest_path.path):
+                output_unmapped_paths.append((job_id, manifest_path.path))
+                continue
+            if reject_windows_specials and (
+                "\\" in relative_source_path or ":" in relative_source_path
+            ):
+                output_unmapped_paths.append((job_id, manifest_path.path))
+                continue
             try:
                 manifest_path.path = str(
                     path_mapping_rule_applier.strict_transform(manifest_path.path)
@@ -284,6 +309,28 @@ def _download_manifest_and_make_paths_absolute(
     manifest.paths = new_manifest_paths
 
     output_manifests[index] = (last_modified, manifest)
+
+
+def _destination_os_path() -> Any:
+    """The path module for local (destination) paths. A test hook for Windows semantics."""
+    return os.path
+
+
+def _is_within_source_root(source_os_path: Any, normalized_root: str, path: str) -> bool:
+    """
+    Whether ``path`` is ``normalized_root`` or below it, using ``source_os_path``
+    (posixpath or ntpath) semantics. ``normalized_root`` is already normcased and
+    normalized; ``path`` must already be normalized.
+    """
+    candidate = source_os_path.normcase(path)
+    if candidate == normalized_root:
+        return True
+    prefix = (
+        normalized_root
+        if normalized_root.endswith(source_os_path.sep)
+        else (normalized_root + source_os_path.sep)
+    )
+    return candidate.startswith(prefix)
 
 
 def _get_manifests_to_download(
@@ -516,10 +563,14 @@ def _download_file_with_transfer_manager(
     boto3_session: boto3.Session,
     s3_client: BaseClient,
     progress_tracker: ProgressTracker,
+    fileobj: Optional[BinaryIO] = None,
 ):
     """
     Downloads a single file from S3 using S3 transfer manager. This is appropriate for a larger
     file that benefits from parallel multi-part download.
+
+    When ``fileobj`` is given the data is written to it; otherwise it is written to
+    ``local_file_path``.
     """
     transfer_manager = get_s3_transfer_manager(s3_client=s3_client)
 
@@ -538,7 +589,7 @@ def _download_file_with_transfer_manager(
     future = transfer_manager.download(
         bucket=s3_bucket,
         key=s3_key,
-        fileobj=str(local_file_path),
+        fileobj=fileobj if fileobj is not None else str(local_file_path),
         subscribers=subscribers,
     )
 
@@ -552,10 +603,14 @@ def _download_file_with_get_object(
     boto3_session: boto3.Session,
     s3_client: BaseClient,
     progress_tracker: ProgressTracker,
+    fileobj: Optional[BinaryIO] = None,
 ):
     """
     Downloads a single file from S3 using get_object. This is appropriate for a smaller
     file that benefits from reduced overhead.
+
+    When ``fileobj`` is given the data is written to it and the caller removes the
+    file on cancellation; otherwise ``local_file_path`` is opened by path.
     """
     res = s3_client.get_object(
         Bucket=s3_bucket,
@@ -564,6 +619,15 @@ def _download_file_with_get_object(
     body = res["Body"]
     # Copy the data this amount at a time
     buffer_size = 128 * 1024
+    if fileobj is not None:
+        while True:
+            data = body.read(buffer_size)
+            if not data:
+                break
+            if not progress_tracker.track_progress_callback(len(data)):
+                raise AssetSyncCancelledError("File download cancelled.")
+            fileobj.write(data)
+        return
     with open(local_file_path, "wb") as fh:
         while True:
             data = body.read(buffer_size)
@@ -588,9 +652,17 @@ def _download_file(
     boto3_session_for_s3: boto3.Session,
     progress_tracker: ProgressTracker,
     file_conflict_resolution: FileConflictResolution,
+    os_user: Optional[str] = None,
+    os_group: Optional[str] = None,
 ) -> None:
     """
     Downloads a file from the S3 bucket to the local directory.
+
+    On POSIX the destination is created relative to a securely opened parent
+    directory and written through that descriptor, so a symbolic link raced into the
+    path cannot redirect the write or the timestamp update. This module has no job
+    identity, so ``os_user``/``os_group`` default to None: a root caller then refuses
+    every symbolic link in the parent path, and a same-user caller keeps its layout.
 
     Args:
         file: A BaseManifestPath whose path is a local absolute path.
@@ -603,10 +675,40 @@ def _download_file(
         boto3_session_for_s3: The boto3.Session to use for accessing S3.
         progress_tracker: Object to update with download progress status.
         file_conflict_resolution: The strategy to use for file conflict resolution.
+        os_user: The job user whose symbolic links are untrusted, if known.
+        os_group: The job group, if known.
     """
     local_file_path = _get_long_path_compatible_path(file.path)
 
     s3_key = f"{cas_prefix}/{file.hash}.{hash_algorithm.value}"
+
+    if sys.platform != "win32":
+        # Re-validate right before the write: the path must be absolute with no ".."
+        # component, so it cannot step outside the root it was validated against.
+        if not os.path.isabs(file.path) or ".." in Path(file.path).parts:
+            raise PathOutsideDirectoryError(
+                f"The download path is not an absolute path without '..': {file.path}"
+            )
+        secure_target = _open_secure_download_target(
+            local_file_path,
+            file_conflict_resolution,
+            collision_lock,
+            collision_file_dict,
+            os_user,
+            os_group,
+        )
+        if secure_target is None:
+            return
+        _download_file_to_secure_target(
+            file,
+            secure_target,
+            s3_bucket,
+            s3_key,
+            s3_client,
+            boto3_session_for_s3,
+            progress_tracker,
+        )
+        return
 
     # If the file name already exists, resolve the conflict based on the file_conflict_resolution
     if local_file_path.is_file():
@@ -629,6 +731,76 @@ def _download_file(
 
     local_file_path.parent.mkdir(parents=True, exist_ok=True)
 
+    _run_download_with_error_translation(
+        file,
+        local_file_path,
+        s3_bucket,
+        s3_key,
+        s3_client,
+        boto3_session_for_s3,
+        progress_tracker,
+        None,
+    )
+
+    # The modified time in the manifest is in microseconds, but utime requires the time be expressed in seconds.
+    modified_time_override = file.mtime / 1000000  # type: ignore[attr-defined]
+    os.utime(local_file_path, (modified_time_override, modified_time_override))  # type: ignore[arg-type]
+
+    # Verify that what we downloaded has the correct file size from the manifest.
+    file_size_on_disk = os.path.getsize(local_file_path)
+    if file_size_on_disk != file.size:
+        # TODO: Improve this error message
+        raise JobAttachmentsError(
+            f"File from S3 for {file.path} had incorrect size {file_size_on_disk}. Required size: {file.size}"
+        )
+
+
+def _download_file_to_secure_target(
+    file: BaseManifestPath,
+    secure_target: _SecureDownloadTarget,
+    s3_bucket: str,
+    s3_key: str,
+    s3_client: BaseClient,
+    boto3_session_for_s3: boto3.Session,
+    progress_tracker: ProgressTracker,
+) -> None:
+    """Download into an already opened secure target, verify its size, and publish it."""
+    try:
+        _run_download_with_error_translation(
+            file,
+            secure_target.path,
+            s3_bucket,
+            s3_key,
+            s3_client,
+            boto3_session_for_s3,
+            progress_tracker,
+            secure_target.fileobj,
+        )
+        secure_target.fileobj.flush()
+        # Size is read from the open descriptor, not by path.
+        file_size_on_disk = os.fstat(secure_target.fileobj.fileno()).st_size
+        if file_size_on_disk != file.size:
+            raise JobAttachmentsError(
+                f"File from S3 for {file.path} had incorrect size {file_size_on_disk}. Required size: {file.size}"
+            )
+    except BaseException:
+        secure_target.abort()
+        raise
+    # The modified time in the manifest is in microseconds, but utime requires the time be expressed in seconds.
+    secure_target.commit(file.mtime / 1000000)  # type: ignore[attr-defined]
+
+
+def _run_download_with_error_translation(
+    file: BaseManifestPath,
+    local_file_path: Path,
+    s3_bucket: str,
+    s3_key: str,
+    s3_client: BaseClient,
+    boto3_session_for_s3: boto3.Session,
+    progress_tracker: ProgressTracker,
+    fileobj: Optional[BinaryIO],
+) -> None:
+    """Run the size-appropriate download and translate its errors."""
     if file.size > 1024 * 1024:
         download_file = _download_file_with_transfer_manager
     else:
@@ -642,6 +814,7 @@ def _download_file(
             boto3_session=boto3_session_for_s3,
             s3_client=s3_client,
             progress_tracker=progress_tracker,
+            fileobj=fileobj,
         )
     except concurrent.futures.CancelledError as ce:
         if progress_tracker and progress_tracker.continue_reporting is False:
@@ -682,18 +855,6 @@ def _download_file(
         ) from bce
     except Exception as e:
         raise AssetSyncError(e) from e
-
-    # The modified time in the manifest is in microseconds, but utime requires the time be expressed in seconds.
-    modified_time_override = file.mtime / 1000000  # type: ignore[attr-defined]
-    os.utime(local_file_path, (modified_time_override, modified_time_override))  # type: ignore[arg-type]
-
-    # Verify that what we downloaded has the correct file size from the manifest.
-    file_size_on_disk = os.path.getsize(local_file_path)
-    if file_size_on_disk != file.size:
-        # TODO: Improve this error message
-        raise JobAttachmentsError(
-            f"File from S3 for {file.path} had incorrect size {file_size_on_disk}. Required size: {file.size}"
-        )
 
 
 def _download_manifest_paths(

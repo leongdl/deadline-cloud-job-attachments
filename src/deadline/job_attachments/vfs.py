@@ -2,7 +2,9 @@
 
 import logging
 import os
+import re
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -10,6 +12,7 @@ import threading
 from typing import Callable, Dict, List, Tuple, Union, Optional
 
 from .exceptions import (
+    PathOutsideDirectoryError,
     SystemCommandNotFoundError,
     VFSExecutableMissingError,
     VFSFailedToMountError,
@@ -17,7 +20,11 @@ from .exceptions import (
     VFSRunPathNotSetError,
 )
 
-from .os_file_permission import PosixFileSystemPermissionSettings
+from .os_file_permission import (
+    PosixFileSystemPermissionSettings,
+    _open_directory_no_untrusted_symlinks,
+    _resolve_gid_for_group,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +36,16 @@ DEADLINE_VFS_EXECUTABLE_SCRIPT = "/scripts/production/al2/run_deadline_vfs_al2.s
 
 DEADLINE_VFS_PID_FILE_NAME = "vfs_pids.txt"
 DEADLINE_MANIFEST_GROUP_READ_PERMS = 0o640
+
+# The pid file is job-writable; these bound the work and waiting it can cause.
+_MAX_PID_FILE_BYTES = 1024 * 1024
+_MAX_PID_FILE_ENTRIES = 64
+_MAX_TOTAL_SHUTDOWN_WAIT_SECONDS = 120
+# A hung fusermount3 or findmnt (for example on a wedged FUSE mount) must not hang the
+# agent, so each run is bounded. A timeout is treated as a failed command.
+_FUSERMOUNT_TIMEOUT_SECONDS = 30
+_FINDMNT_TIMEOUT_SECONDS = 10
+_PID_LINE_PATTERN = re.compile(r"^(.*):([0-9]+):(.*)$")
 
 VFS_CACHE_REL_PATH_IN_SESSION = ".vfs_object_cache"
 VFS_MANIFEST_FOLDER_IN_SESSION = ".vfs_manifests"
@@ -115,6 +132,136 @@ class VFSProcessManager(object):
         self._on_mount_complete = on_mount_complete
 
     @classmethod
+    def _open_pid_file_at(cls, session_fd: int, flags: int) -> int:
+        """
+        Open the VFS pid file relative to a securely opened session directory.
+
+        O_NOFOLLOW prevents a job-planted symlink from redirecting the root operation
+        onto another file. O_NONBLOCK plus an fstat check keeps a FIFO from blocking the
+        agent. Hard-linked pid files are rejected because they alias another inode.
+        """
+        fd = os.open(
+            DEADLINE_VFS_PID_FILE_NAME,
+            flags | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+            0o666,
+            dir_fd=session_fd,
+        )
+        try:
+            pid_stat = os.fstat(fd)
+            if not stat.S_ISREG(pid_stat.st_mode) or pid_stat.st_nlink > 1:
+                raise PathOutsideDirectoryError(
+                    f"VFS pid file is not a regular, single-link file: {DEADLINE_VFS_PID_FILE_NAME}"
+                )
+            if pid_stat.st_size > _MAX_PID_FILE_BYTES:
+                raise PathOutsideDirectoryError(
+                    f"VFS pid file is larger than {_MAX_PID_FILE_BYTES} bytes: "
+                    f"{DEADLINE_VFS_PID_FILE_NAME}"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    @staticmethod
+    def _read_pid_file_lines(file) -> List[str]:
+        """
+        Read the pid file's lines, refusing more than _MAX_PID_FILE_BYTES.
+
+        The size is checked at open time, but the job can append after that, so the
+        read itself is bounded too.
+        """
+        content = file.read(_MAX_PID_FILE_BYTES + 1)
+        if len(content) > _MAX_PID_FILE_BYTES:
+            raise PathOutsideDirectoryError(
+                f"VFS pid file is larger than {_MAX_PID_FILE_BYTES} bytes: "
+                f"{DEADLINE_VFS_PID_FILE_NAME}"
+            )
+        return content.splitlines()
+
+    @staticmethod
+    def _parse_pid_line(line: str) -> Optional[Tuple[str, str, str]]:
+        """
+        Parse one ``mount_point:pid:manifest_path`` entry from the VFS pid file.
+
+        The pid file lives in a job-writable session directory, so its contents are
+        untrusted. Blank lines are skipped and malformed lines are ignored rather than
+        raising. The pid is the last all-digit field between two colons, so a colon in
+        the mount point is kept as part of it; a manifest path that itself contains
+        ":<digits>:" would be split at that point instead.
+        """
+        line = line.strip()
+        if not line:
+            return None
+        match = _PID_LINE_PATTERN.match(line)
+        if match is None:
+            log.warning(f"Ignoring malformed VFS pid file entry: {line!r}")
+            return None
+        mount_point, pid, manifest_path = match.groups()
+        if "\n" in mount_point or "\r" in mount_point:
+            log.warning(f"Ignoring VFS pid file entry with a newline in its mount point: {line!r}")
+            return None
+        return mount_point, pid, manifest_path
+
+    @staticmethod
+    def _is_mount_point_in_session(mount_point: str, session_dir: Path) -> bool:
+        """
+        Whether a pid-file mount point may be acted on: an absolute path strictly
+        below the session directory. Anything else in the job-writable pid file is
+        ignored, so it cannot direct the agent to unmount or wait on other paths.
+        """
+        if not mount_point or not os.path.isabs(mount_point):
+            return False
+        session_abs = os.path.abspath(os.fspath(session_dir))
+        mount_abs = os.path.abspath(mount_point)
+        if mount_abs == session_abs:
+            return False
+        try:
+            return os.path.commonpath([session_abs, mount_abs]) == session_abs
+        except ValueError:
+            return False
+
+    @classmethod
+    def _session_pid_entries(
+        cls, lines: List[str], session_dir: Path
+    ) -> List[Tuple[str, str, str]]:
+        """
+        Parse pid-file lines into entries the agent may act on: valid, inside the
+        session directory, one per mount point, and at most _MAX_PID_FILE_ENTRIES.
+        """
+        entries: List[Tuple[str, str, str]] = []
+        seen: set = set()
+        for line in lines:
+            entry = cls._parse_pid_line(line)
+            if entry is None:
+                continue
+            mount_point = entry[0]
+            if not cls._is_mount_point_in_session(mount_point, session_dir):
+                log.warning(
+                    f"Ignoring VFS pid file entry outside the session directory: {mount_point!r}"
+                )
+                continue
+            if mount_point in seen:
+                continue
+            seen.add(mount_point)
+            if len(entries) >= _MAX_PID_FILE_ENTRIES:
+                log.warning(
+                    f"VFS pid file has more than {_MAX_PID_FILE_ENTRIES} entries; "
+                    "ignoring the rest."
+                )
+                break
+            entries.append(entry)
+        return entries
+
+    @classmethod
+    def _open_session_dir(
+        cls, session_dir: Path, os_user: Optional[str], os_group: Optional[str] = None
+    ) -> int:
+        session_fd, _ = _open_directory_no_untrusted_symlinks(
+            os.fspath(session_dir), os_user, os_group
+        )
+        return session_fd
+
+    @classmethod
     def kill_all_processes(cls, session_dir: Path, os_user: str) -> None:
         """
         Kill all existing VFS processes when outputs have been uploaded.
@@ -123,15 +270,61 @@ class VFSProcessManager(object):
         """
         log.info("Terminating all VFS processes.")
         try:
-            pid_file_path = (session_dir / DEADLINE_VFS_PID_FILE_NAME).resolve()
-            with open(pid_file_path, "r") as file:
-                for line in file.readlines():
-                    line = line.strip()
-                    mount_point, _, _ = line.split(":")
-                    cls.shutdown_libfuse_mount(mount_point, os_user, session_dir)
-            os.remove(pid_file_path)
+            session_fd = cls._open_session_dir(session_dir, os_user)
         except FileNotFoundError:
-            log.warning(f"VFS pid file not found at {pid_file_path}")
+            log.warning(f"VFS session directory not found at {session_dir}")
+            return
+        try:
+            try:
+                pid_fd = cls._open_pid_file_at(session_fd, os.O_RDONLY)
+            except FileNotFoundError:
+                log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
+                return
+            except (OSError, PathOutsideDirectoryError) as e:
+                log.warning(
+                    f"Refusing to read VFS pid file at "
+                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
+                )
+                # Remove the unsafe directory entry itself (for example a planted
+                # symlink), never the object it points to.
+                try:
+                    os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
+                except OSError:
+                    pass
+                return
+            try:
+                with os.fdopen(pid_fd, "r") as file:
+                    lines = cls._read_pid_file_lines(file)
+            except (OSError, PathOutsideDirectoryError, UnicodeDecodeError) as e:
+                log.warning(
+                    f"Refusing to read VFS pid file at "
+                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
+                )
+                try:
+                    os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
+                except OSError:
+                    pass
+                return
+            # The total wait across all mounts is bounded, so a pid file full of
+            # entries cannot keep the agent waiting for each one in turn.
+            wait_deadline = time.monotonic() + _MAX_TOTAL_SHUTDOWN_WAIT_SECONDS
+            for entry in cls._session_pid_entries(lines, session_dir):
+                mount_point = entry[0]
+                remaining_wait = max(0, int(wait_deadline - time.monotonic()))
+                try:
+                    cls.shutdown_libfuse_mount(
+                        mount_point, os_user, session_dir, mount_wait_seconds=remaining_wait
+                    )
+                except Exception as e:
+                    # One failed mount must not leave the remaining mounts running.
+                    log.warning(f"Failed to shut down VFS mount at {mount_point}: {e}")
+            # Unlink the directory entry itself, never the target of a symlink.
+            try:
+                os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(session_fd)
 
     @classmethod
     def get_shutdown_args(cls, mount_path: str, os_user: str):
@@ -147,23 +340,36 @@ class VFSProcessManager(object):
         return [_find_sudo(), "-u", os_user, fusermount3_path, "-u", mount_path]
 
     @classmethod
-    def shutdown_libfuse_mount(cls, mount_path: str, os_user: str, session_dir: Path) -> bool:
+    def shutdown_libfuse_mount(
+        cls, mount_path: str, os_user: str, session_dir: Path, mount_wait_seconds: int = 60
+    ) -> bool:
         """
         Shut down the mount at the provided path using the fusermount3 unmount option
         as the provided user
         :param mount_path: path to mounted folder
+        :param mount_wait_seconds: how long to wait for the mount to disappear
         """
         log.info(f"Attempting to shut down {mount_path} as {os_user}")
         shutdown_args = cls.get_shutdown_args(mount_path, os_user)
         if not shutdown_args:
             return False
+        run_result: Optional[subprocess.CompletedProcess] = None
+        # Keep the fusermount3 run inside the caller's wait budget (at least 1 second,
+        # so an exhausted budget still makes one quick attempt).
+        run_timeout = min(_FUSERMOUNT_TIMEOUT_SECONDS, max(1, mount_wait_seconds))
         try:
-            run_result = subprocess.run(shutdown_args, check=True)
+            run_result = subprocess.run(shutdown_args, check=True, timeout=run_timeout)
+        except subprocess.TimeoutExpired:
+            log.warning(f"Shutdown of {mount_path} did not finish within {run_timeout} seconds")
+            return False
         except subprocess.CalledProcessError as e:
             log.warning(f"Shutdown failed with error {e}")
             # Don't reraise, check if mount is gone
-        log.info(f"Shutdown returns {run_result.returncode}")
-        return cls.wait_for_mount(mount_path, session_dir, expected=False)
+        if run_result is not None:
+            log.info(f"Shutdown returns {run_result.returncode}")
+        return cls.wait_for_mount(
+            mount_path, session_dir, mount_wait_seconds=mount_wait_seconds, expected=False
+        )
 
     @classmethod
     def kill_process_at_mount(cls, session_dir: Path, mount_point: str, os_user: str) -> bool:
@@ -175,35 +381,65 @@ class VFSProcessManager(object):
         :param mount_point: local directory to search for
         :param os_user: user to attempt shut down as
         """
-        if not cls.is_mount(mount_point):
+        if not cls._is_mount_point_in_session(mount_point, session_dir):
+            log.warning(f"{mount_point} is not below the session directory {session_dir}")
+            return False
+        if not cls.is_mount(mount_point, timeout_result=True):
             log.info(f"{mount_point} is not a mount, returning")
             return False
         log.info(f"Terminating deadline_vfs processes at {mount_point}.")
         mount_point_found: bool = False
         try:
-            pid_file_path = (session_dir / DEADLINE_VFS_PID_FILE_NAME).resolve()
-            with open(pid_file_path, "r") as file:
-                lines = file.readlines()
-            with open(pid_file_path, "w") as file:
-                for line in lines:
-                    line = line.strip()
-                    if mount_point_found:
-                        file.write(line)
-                    else:
-                        mount_for_pid, _, _ = line.split(":")
-                        if mount_for_pid == mount_point:
-                            cls.shutdown_libfuse_mount(mount_point, os_user, session_dir)
-                            mount_point_found = True
-                        else:
-                            file.write(line)
+            session_fd = cls._open_session_dir(session_dir, os_user)
         except FileNotFoundError:
-            log.warning(f"VFS pid file not found at {pid_file_path}")
+            log.warning(f"VFS session directory not found at {session_dir}")
             return False
+        try:
+            try:
+                pid_fd = cls._open_pid_file_at(session_fd, os.O_RDWR)
+            except FileNotFoundError:
+                log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
+                return False
+            except (OSError, PathOutsideDirectoryError) as e:
+                log.warning(
+                    f"Refusing to modify VFS pid file at "
+                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
+                )
+                return False
+            with os.fdopen(pid_fd, "r+") as file:
+                try:
+                    lines = cls._read_pid_file_lines(file)
+                except (PathOutsideDirectoryError, UnicodeDecodeError) as e:
+                    log.warning(
+                        f"Refusing to modify VFS pid file at "
+                        f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
+                    )
+                    return False
+                file.seek(0)
+                file.truncate()
+                # Only valid, deduplicated, in-session entries are kept.
+                for entry in cls._session_pid_entries(lines, session_dir):
+                    if not mount_point_found and entry[0] == mount_point:
+                        mount_point_found = True
+                        continue
+                    file.write(":".join(entry) + "\n")
+        finally:
+            os.close(session_fd)
 
+        if mount_point_found:
+            # The pid file has already been rewritten without this entry; shut the
+            # mount down after the descriptor is released.
+            cls.shutdown_libfuse_mount(mount_point, os_user, session_dir)
         return mount_point_found
 
     @classmethod
-    def get_manifest_path_for_mount(cls, session_dir: Path, mount_point: str) -> Optional[Path]:
+    def get_manifest_path_for_mount(
+        cls,
+        session_dir: Path,
+        mount_point: str,
+        os_user: Optional[str] = None,
+        os_group: Optional[str] = None,
+    ) -> Optional[Path]:
         """
         Given a mount_point this searches the pid file for the associated manifest path.
 
@@ -213,30 +449,112 @@ class VFSProcessManager(object):
         :returns: Path to the manifest file for mount if there is one
         """
         try:
-            pid_file_path = (session_dir / DEADLINE_VFS_PID_FILE_NAME).resolve()
-            with open(pid_file_path, "r") as file:
-                for line in file.readlines():
-                    line = line.strip()
-                    mount_for_pid, _, manifest_path = line.split(":")
-                    if mount_for_pid == mount_point:
-                        if os.path.exists(manifest_path):
-                            return Path(manifest_path)
-                        else:
-                            log.warning(f"Expected VFS input manifest at {manifest_path}")
-                            return None
+            session_fd = cls._open_session_dir(session_dir, os_user, os_group)
         except FileNotFoundError:
-            log.warning(f"VFS pid file not found at {pid_file_path}")
+            log.warning(f"VFS session directory not found at {session_dir}")
+            return None
+        try:
+            try:
+                pid_fd = cls._open_pid_file_at(session_fd, os.O_RDONLY)
+            except FileNotFoundError:
+                log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
+                return None
+            except (OSError, PathOutsideDirectoryError) as e:
+                log.warning(
+                    f"Refusing to read VFS pid file at "
+                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
+                )
+                return None
+            try:
+                with os.fdopen(pid_fd, "r") as file:
+                    lines = cls._read_pid_file_lines(file)
+            except (OSError, PathOutsideDirectoryError, UnicodeDecodeError) as e:
+                log.warning(
+                    f"Refusing to read VFS pid file at "
+                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
+                )
+                return None
+        finally:
+            os.close(session_fd)
+
+        manifest_dir = session_dir / VFS_MANIFEST_FOLDER_IN_SESSION
+        manifest_dir_abs = os.path.abspath(os.fspath(manifest_dir))
+        for line in lines:
+            entry = cls._parse_pid_line(line)
+            if entry is None:
+                continue
+            mount_for_pid, _, manifest_path = entry
+            if mount_for_pid != mount_point:
+                continue
+
+            # The pid file is job-writable. Only accept a direct child of the VFS
+            # manifest directory, opened without following a symlink.
+            if not os.path.isabs(manifest_path):
+                log.warning(f"VFS manifest path is not absolute: {manifest_path}")
+                return None
+            manifest_path_abs = os.path.abspath(manifest_path)
+            if os.path.dirname(manifest_path_abs) != manifest_dir_abs:
+                log.warning(f"VFS manifest path is outside the manifest directory: {manifest_path}")
+                return None
+            manifest_name = os.path.basename(manifest_path_abs)
+            if manifest_name in ("", ".", ".."):
+                log.warning(f"VFS manifest path is not a file: {manifest_path}")
+                return None
+            try:
+                manifest_dir_fd, _ = _open_directory_no_untrusted_symlinks(
+                    manifest_dir_abs, os_user, os_group
+                )
+                try:
+                    manifest_fd = os.open(
+                        manifest_name,
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_NONBLOCK", 0),
+                        dir_fd=manifest_dir_fd,
+                    )
+                    try:
+                        manifest_stat = os.fstat(manifest_fd)
+                        if not stat.S_ISREG(manifest_stat.st_mode) or manifest_stat.st_nlink > 1:
+                            log.warning(
+                                f"VFS manifest is not a regular, single-link file: {manifest_path}"
+                            )
+                            return None
+                    finally:
+                        os.close(manifest_fd)
+                finally:
+                    os.close(manifest_dir_fd)
+            except (OSError, PathOutsideDirectoryError):
+                log.warning(f"Expected VFS input manifest at {manifest_path}")
+                return None
+            return Path(manifest_dir_abs) / manifest_name
 
         log.warning(f"No manifest found for mount {mount_point}")
         return None
 
     @classmethod
-    def is_mount(cls, path) -> bool:
+    def is_mount(cls, path, timeout_result: bool = False) -> bool:
         """
         os.path.ismount returns false for libfuse mounts owned by "other users",
         use findmnt instead
+
+        :param timeout_result: what to return when findmnt does not finish in
+            _FINDMNT_TIMEOUT_SECONDS. A caller waiting for a mount to disappear passes
+            True so a hung findmnt is not read as "unmounted".
         """
-        return subprocess.run(["findmnt", path]).returncode == 0
+        # "--" ends option parsing, so a path such as "--poll" is not read as an option.
+        try:
+            return (
+                subprocess.run(
+                    ["findmnt", "--", os.fspath(path)], timeout=_FINDMNT_TIMEOUT_SECONDS
+                ).returncode
+                == 0
+            )
+        except subprocess.TimeoutExpired:
+            log.warning(
+                f"findmnt for {path} did not finish within {_FINDMNT_TIMEOUT_SECONDS} seconds"
+            )
+            return timeout_result
 
     @classmethod
     def wait_for_mount(cls, mount_path, session_dir, mount_wait_seconds=60, expected=True) -> bool:
@@ -250,11 +568,16 @@ class VFSProcessManager(object):
         """
         log.info(f"Waiting for is_mount at {mount_path} to return {expected}..")
         wait_seconds = mount_wait_seconds
+        # Each findmnt can take up to its timeout, so also bound the wait by wall clock.
+        wait_deadline = time.monotonic() + mount_wait_seconds
         while wait_seconds >= 0:
-            if cls.is_mount(mount_path) == expected:
+            # A findmnt timeout never counts as reaching the expected state.
+            if cls.is_mount(mount_path, timeout_result=not expected) == expected:
                 log.info(f"is_mount on {mount_path} returns {expected}, returning")
                 return True
             wait_seconds -= 1
+            if time.monotonic() >= wait_deadline:
+                break
             if wait_seconds >= 0:
                 log.info(f"is_mount on {mount_path} not {expected}, sleeping...")
                 time.sleep(1)
@@ -426,15 +749,45 @@ class VFSProcessManager(object):
         return os.path.join(self._mount_point, relative_file_name)
 
     @classmethod
-    def create_mount_point(cls, mount_point: Union[os.PathLike, str]) -> None:
+    def create_mount_point(
+        cls,
+        mount_point: Union[os.PathLike, str],
+        os_user: Optional[str] = None,
+        os_group: Optional[str] = None,
+    ) -> None:
         """
-        By default fuse won't create our mount folder, create it if it doesn't exist
+        By default fuse won't create our mount folder, create it if it doesn't exist.
+
+        The directory is created/opened with the same no-untrusted-symlink discipline as
+        the permission pass, and the mode is set on the resulting descriptor. A mount
+        point under the job-writable session directory cannot be redirected through a
+        symbolic link to another location.
         """
-        if os.path.exists(mount_point) is False:
-            log.info(f"Creating mount point at {mount_point}")
-            os.makedirs(mount_point, exist_ok=True)
-            log.info(f"Modifying permissions of mount point at {mount_point}")
-            os.chmod(path=mount_point, mode=0o777)
+        if os_user is None:
+            try:
+                import pwd
+
+                os_user = pwd.getpwuid(os.geteuid()).pw_name
+            except (ImportError, KeyError):
+                os_user = ""
+        if os_group is None:
+            try:
+                import grp
+
+                os_group = grp.getgrgid(os.getegid()).gr_name
+            except (ImportError, KeyError):
+                os_group = ""
+
+        log.info(f"Creating mount point at {mount_point}")
+        mount_point_fd, created = _open_directory_no_untrusted_symlinks(
+            os.fspath(mount_point), os_user, os_group, create=True
+        )
+        try:
+            if created:
+                log.info(f"Modifying permissions of mount point at {mount_point}")
+                os.fchmod(mount_point_fd, 0o777)
+        finally:
+            os.close(mount_point_fd)
 
     @classmethod
     def get_cwd(cls) -> Union[os.PathLike, str]:
@@ -474,9 +827,42 @@ class VFSProcessManager(object):
             log.error(f"Manifest not found at {self._manifest_path}")
             return
         if self._os_group is not None:
+            gid = _resolve_gid_for_group(self._os_group)
+            manifest_dir = os.path.dirname(self._manifest_path) or "."
+            manifest_name = os.path.basename(self._manifest_path)
             try:
-                shutil.chown(self._manifest_path, group=self._os_group)
-                os.chmod(self._manifest_path, DEADLINE_MANIFEST_GROUP_READ_PERMS)
+                # Open the manifest's parent directory with the same no-untrusted-symlink
+                # discipline as the permission pass, then open the manifest itself without
+                # following a symlink. This keeps a swapped directory or manifest from
+                # redirecting the root ownership/mode change onto another file.
+                parent_fd, _ = _open_directory_no_untrusted_symlinks(
+                    manifest_dir, self._os_user, self._os_group
+                )
+                try:
+                    open_flags = (
+                        os.O_RDONLY
+                        | os.O_NOFOLLOW
+                        | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                    )
+                    manifest_fd = os.open(manifest_name, open_flags, dir_fd=parent_fd)
+                    try:
+                        manifest_stat = os.fstat(manifest_fd)
+                        if not stat.S_ISREG(manifest_stat.st_mode):
+                            raise PathOutsideDirectoryError(
+                                f"Manifest path is not a regular file: {self._manifest_path}"
+                            )
+                        if manifest_stat.st_nlink > 1:
+                            raise PathOutsideDirectoryError(
+                                "Manifest file has multiple hard links and cannot be "
+                                f"safely permissioned: {self._manifest_path}"
+                            )
+                        os.fchown(manifest_fd, -1, gid)
+                        os.fchmod(manifest_fd, DEADLINE_MANIFEST_GROUP_READ_PERMS)
+                    finally:
+                        os.close(manifest_fd)
+                finally:
+                    os.close(parent_fd)
             except OSError as e:
                 log.error(f"Failed to set ownership with error {e}")
                 raise
@@ -489,8 +875,14 @@ class VFSProcessManager(object):
         self._run_path = session_dir
         log.info(f"Using run_path {self._run_path}")
         log.info(f"Using mount_point {self._mount_point}")
+        if VFSProcessManager.is_mount(self._mount_point, timeout_result=True):
+            # A second VFS on a live mount would stack over the first one.
+            raise VFSFailedToMountError(
+                f"Refusing to start a VFS at {self._mount_point}: a file system is already "
+                "mounted there."
+            )
         self.set_manifest_owner()
-        VFSProcessManager.create_mount_point(self._mount_point)
+        VFSProcessManager.create_mount_point(self._mount_point, self._os_user, self._os_group)
         start_command = self.build_launch_command(self._mount_point)
         launch_env = self.get_launch_environ()
         log.info(f"Launching VFS with command {start_command}")
@@ -533,24 +925,28 @@ class VFSProcessManager(object):
             log.error("Failed to mount, shutting down")
             raise VFSFailedToMountError
 
+        session_fd = self._open_session_dir(session_dir, self._os_user, self._os_group)
         try:
-            # if the pid file exists, add the new VFS instance and remove any it replaced
-            pid_file_path = (session_dir / DEADLINE_VFS_PID_FILE_NAME).resolve()
-            with open(pid_file_path, "r") as file:
-                lines = file.readlines()
-            with open(pid_file_path, "w") as file:
+            # Read, replace, and rewrite the pid file through one descriptor. The file
+            # lives in the job-writable session directory, so it must never be resolved
+            # and re-opened by path.
+            pid_fd = self._open_pid_file_at(session_fd, os.O_RDWR | os.O_CREAT)
+            with os.fdopen(pid_fd, "r+") as file:
+                lines = self._read_pid_file_lines(file)
+                file.seek(0)
+                file.truncate()
                 file.write(f"{self._mount_point}:{self._vfs_proc.pid}:{self._manifest_path}\n")
                 for line in lines:
-                    line = line.strip()
-                    entry_mount_point, entry_pid, entry_manifest_path = line.split(":")
+                    entry = self._parse_pid_line(line)
+                    if entry is None:
+                        continue
+                    entry_mount_point, entry_pid, _ = entry
                     if self._mount_point != entry_mount_point:
-                        file.write(f"{line}\n")
+                        file.write(f"{line.strip()}\n")
                     else:
                         log.warning(f"Pid {entry_pid} entry not removed at {entry_mount_point}")
-        except FileNotFoundError:
-            # if the pid file doesn't exist, this will create it
-            with open(pid_file_path, "a") as file:
-                file.write(f"{self._mount_point}:{self._vfs_proc.pid}:{self._manifest_path}")
+        finally:
+            os.close(session_fd)
 
     def get_mount_point(self) -> Union[os.PathLike, str]:
         return self._mount_point

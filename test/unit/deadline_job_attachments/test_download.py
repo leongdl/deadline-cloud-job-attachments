@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 
 from collections import Counter
 from dataclasses import dataclass, fields
@@ -55,6 +56,8 @@ from deadline.job_attachments.download import (
     _get_tasks_manifests_keys_from_s3,
     _list_s3_objects_with_error_handling,
     _merge_asset_manifests_sorted_asc_by_last_modified,
+    _read_manifest_file,
+    _write_manifest_to_temp_file,
     VFS_CACHE_REL_PATH_IN_SESSION,
     VFS_MANIFEST_FOLDER_IN_SESSION,
     VFS_MANIFEST_FOLDER_PERMISSIONS,
@@ -63,6 +66,7 @@ from deadline.job_attachments.download import (
     TEMP_DOWNLOAD_ADDED_CHARS_LENGTH,
 )
 from deadline.job_attachments import download
+from deadline.job_attachments import os_file_permission
 from deadline.job_attachments._utils import (
     WINDOWS_UNC_PATH_STRING_PREFIX,
     _get_long_path_compatible_path,
@@ -789,9 +793,13 @@ class TestFullDownload:
         manifest = decode_manifest(manifest_str)
         manifests_by_root = {str(tmp_path): manifest}
 
+        import grp
+
+        own_gid = os.getgid()
+        own_group = grp.getgrgid(own_gid).gr_name
         fs_permission_settings = PosixFileSystemPermissionSettings(
             os_user="test-user",
-            os_group="test-group",
+            os_group=own_group,
             dir_mode=0o20,
             file_mode=0o20,
         )
@@ -799,33 +807,26 @@ class TestFullDownload:
         mock_on_downloading_files = MagicMock(return_value=True)
 
         # IF
-        with patch("shutil.chown") as mock_chown, patch("os.chmod") as mock_chmod:
-            _ = download_files_from_manifests(
-                s3_bucket=self.job_attachment_settings.s3BucketName,
-                manifests_by_root=manifests_by_root,
-                cas_prefix=self.job_attachment_settings.full_cas_prefix(),
-                fs_permission_settings=fs_permission_settings,
-                on_downloading_files=mock_on_downloading_files,
-            )
+        _ = download_files_from_manifests(
+            s3_bucket=self.job_attachment_settings.s3BucketName,
+            manifests_by_root=manifests_by_root,
+            cas_prefix=self.job_attachment_settings.full_cas_prefix(),
+            fs_permission_settings=fs_permission_settings,
+            on_downloading_files=mock_on_downloading_files,
+        )
 
         # THEN
-        # Ensure that `chown` and `chmod` are properly called with the given permission settings
-        # for the downloaded files (and directory) paths.
+        # The permission pass now applies changes via symlink-safe descriptor operations
+        # (fchown/fchmod through an O_NOFOLLOW openat walk), so assert the resulting
+        # end-state rather than the underlying os calls: every target file and directory
+        # gains group-write and the requested group ownership.
         expected_changed_paths = [
             tmp_path / rel_path for rel_path in self.TARGET_PERMISSION_CHANGE_PATHS_RELATIVE
         ]
-
-        chown_expected_calls = [
-            str(call(path, group="test-group")) for path in expected_changed_paths
-        ]
-        chown_actual_calls = [str(call_args) for call_args in mock_chown.call_args_list]
-        assert Counter(chown_actual_calls) == Counter(chown_expected_calls)
-
-        chmod_expected_calls = [
-            str(call(path, path.stat().st_mode | 0o20)) for path in expected_changed_paths
-        ]
-        chmod_actual_calls = [str(call_args) for call_args in mock_chmod.call_args_list]
-        assert Counter(chmod_actual_calls) == Counter(chmod_expected_calls)
+        for path in expected_changed_paths:
+            path_stat = os.stat(path)
+            assert path_stat.st_gid == own_gid, f"group ownership not set on {path}"
+            assert path_stat.st_mode & 0o20, f"group-write not added on {path}"
 
         # Ensure that only the expected files are there and no extras.
         expected_files = [
@@ -1783,7 +1784,7 @@ class TestFullDownload:
                 " or contact support for further assistance."
             ) in str(exc.value)
 
-    def test_download_file_error_message_on_access_denied(self):
+    def test_download_file_error_message_on_access_denied(self, tmp_path):
         """
         Test if the function raises the expected exception with a proper error message
         when S3 client's download_file returns an Access Denied (403) error.
@@ -1816,7 +1817,7 @@ class TestFullDownload:
                 download_file(
                     file_path,
                     HashAlgorithm.XXH128,
-                    "/home/username/assets",
+                    str(tmp_path / "assets"),
                     mock_lock,
                     mock_collision_dict,
                     "test-bucket",
@@ -1832,12 +1833,14 @@ class TestFullDownload:
                 "Error downloading file in bucket 'test-bucket', Target key or prefix: 'rootPrefix/Data/input1.xxh128', "
                 "HTTP Status Code: 403, Forbidden or Access denied. "
             ) in str(exc.value)
-            failed_file_path = Path("/home/username/assets/inputs/input1.txt")
+            failed_file_path = tmp_path / "assets" / "inputs" / "input1.txt"
             assert (f"(Failed to download the file to {str(failed_file_path)})") in str(exc.value)
+            # A failed download must not leave the created destination behind.
+            assert not failed_file_path.exists()
             mock_lock.assert_not_called()
             mock_collision_dict.assert_not_called()
 
-    def test_download_file_error_message_on_timeout(self):
+    def test_download_file_error_message_on_timeout(self, tmp_path):
         """
         Test that the appropriate error is raised when a ReadTimeoutError occurs
         during a transfer manager's download operation.
@@ -1869,7 +1872,7 @@ class TestFullDownload:
                 download_file(
                     file_path,
                     HashAlgorithm.XXH128,
-                    "/home/username/assets",
+                    str(tmp_path / "assets"),
                     mock_lock,
                     mock_collision_dict,
                     "test-bucket",
@@ -2099,6 +2102,12 @@ class TestFullDownload:
         )
         assert copy_len >= WINDOWS_MAX_PATH_LENGTH, f"Copy should become long path: {copy_len}"
 
+        if not expect_unc_prefix:
+            # POSIX downloads create the destination relative to a directory descriptor,
+            # so the conflict must exist on disk rather than through a patched is_file.
+            Path(base_dir).mkdir(parents=True, exist_ok=True)
+            original_file.write_text("existing\n")
+
         # Create test file path object for the manifest
         file_path = ManifestPathv2023_03_03(
             path=f"{long_base_name}.txt", hash="testhash", size=1, mtime=1234000000
@@ -2139,7 +2148,7 @@ class TestFullDownload:
             patch("os.utime"),
         ):
             # Call download_file with CREATE_COPY resolution
-            download_file(
+            _, downloaded_path = download_file(
                 file_path,
                 HashAlgorithm.XXH128,
                 str(base_dir),
@@ -2161,6 +2170,12 @@ class TestFullDownload:
                 fileobj_path = download_call.args[2]
             else:
                 fileobj_path = download_call.kwargs.get("fileobj", "")
+            if not expect_unc_prefix:
+                # POSIX passes an open binary file object; the path is the returned one.
+                assert not isinstance(fileobj_path, str)
+                fileobj_path = str(downloaded_path)
+                assert Path(fileobj_path).is_file()
+                assert original_file.read_text() == "existing\n"
 
             # Platform-specific path format validation
             if expect_unc_prefix:
@@ -2552,7 +2567,7 @@ def test_handle_existing_vfs_no_mount_returns(test_manifest_one: dict):
         result_manifest = handle_existing_vfs(
             manifest, Path("/some/session/dir"), "/not/a/mount", "test-user"
         )
-        mock_is_mount.assert_called_once_with("/not/a/mount")
+        mock_is_mount.assert_called_once_with("/not/a/mount", timeout_result=True)
     assert manifest == result_manifest
 
 
@@ -2587,11 +2602,13 @@ def test_handle_existing_vfs_success(
         result_manifest = handle_existing_vfs(
             manifest_two, session_path, "/some/mount", "test-user"
         )
-        mock_is_mount.assert_called_once_with("/some/mount")
+        mock_is_mount.assert_called_once_with("/some/mount", timeout_result=True)
         mock_get_manifest_path.assert_called_once_with(
-            session_dir=session_path, mount_point="/some/mount"
+            session_dir=session_path, mount_point="/some/mount", os_user="test-user", os_group=None
         )
-        mock_decode_manifest.assert_called_once_with("/some/manifest/path")
+        mock_decode_manifest.assert_called_once_with(
+            "/some/manifest/path", os_user="test-user", os_group=None
+        )
         mock_kill_process.assert_called_once_with(
             session_dir=session_path, mount_point="/some/mount", os_user="test-user"
         )
@@ -2672,22 +2689,212 @@ def test_mount_vfs_from_manifests(
                     session_dir=temp_dir_path,
                     mount_point="/some/root/one",
                     os_user="test-user",
+                    os_group="test-group",
                 ),
                 call(
                     manifest=manifest_two,
                     session_dir=temp_dir_path,
                     mount_point="/some/root/two",
                     os_user="test-user",
+                    os_group="test-group",
                 ),
             ]
         )
 
         mock_write_manifest.assert_has_calls(
-            [call(merged_decoded, dir=manifest_path), call(merged_decoded, dir=manifest_path)]
+            [
+                call(
+                    merged_decoded,
+                    dir=manifest_path,
+                    os_user="test-user",
+                    os_group="test-group",
+                ),
+                call(
+                    merged_decoded,
+                    dir=manifest_path,
+                    os_user="test-user",
+                    os_group="test-group",
+                ),
+            ]
         )
         mock_vfs_start.assert_has_calls(
             [call(session_dir=temp_dir_path), call(session_dir=temp_dir_path)]
         )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="This VFS test is currently not valid for windows - VFS is a linux only feature currently.",
+)
+def test_mount_vfs_from_manifests_applies_permissions_to_directory_cache(
+    test_manifest_one: dict, tmp_path: Path
+):
+    """
+    The VFS cache path is a directory passed through the file pass. With a non-None
+    cas_prefix the real _set_fs_group must accept that directory target and apply
+    file_mode to it (and dir_mode to its parents).
+    """
+    grp = pytest.importorskip("grp")
+    pwd = pytest.importorskip("pwd")
+    os_user = pwd.getpwuid(os.getuid()).pw_name
+    os_group = grp.getgrgid(os.getgid()).gr_name
+    fs_permissions = PosixFileSystemPermissionSettings(
+        os_user, os_group, dir_mode=0o020, file_mode=0o020
+    )
+    manifest = decode_manifest(json.dumps(test_manifest_one))
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+
+    with (
+        patch(
+            f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
+            return_value=manifest,
+        ),
+        patch(
+            f"{deadline.__package__}.job_attachments.download._write_manifest_to_temp_file",
+            return_value=str(session_dir / "manifest.json"),
+        ),
+        patch(f"{deadline.__package__}.job_attachments.download.VFSProcessManager.start"),
+    ):
+        mount_vfs_from_manifests(
+            "test-bucket",
+            {"/some/root/one": manifest},
+            boto3_session=boto3.Session(region_name="us-west-2"),
+            session_dir=session_dir,
+            os_env_vars={},
+            fs_permission_settings=fs_permissions,
+            cas_prefix="cas/test",
+        )
+
+    cache_target = session_dir / VFS_CACHE_REL_PATH_IN_SESSION / "cas" / "test"
+    assert cache_target.is_dir()
+    assert stat.S_IMODE(os.lstat(cache_target).st_mode) & 0o020
+    assert stat.S_IMODE(os.lstat(session_dir / VFS_CACHE_REL_PATH_IN_SESSION).st_mode) & 0o020
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="This VFS test is currently not valid for windows - VFS is a linux only feature currently.",
+)
+def test_mount_vfs_does_not_mutate_manifest_folder_permissions(
+    test_manifest_one: dict, tmp_path: Path
+):
+    """VFS_MANIFEST_FOLDER_PERMISSIONS is a module global; each call must copy it."""
+    manifest = decode_manifest(json.dumps(test_manifest_one))
+    captured = []
+
+    def _capture_set_fs_group(*args, **kwargs):
+        captured.append(args)
+
+    with (
+        patch(
+            f"{deadline.__package__}.job_attachments.download._set_fs_group",
+            side_effect=_capture_set_fs_group,
+        ),
+        patch(
+            f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
+            return_value=manifest,
+        ),
+        patch(
+            f"{deadline.__package__}.job_attachments.download._write_manifest_to_temp_file",
+            return_value=str(tmp_path / "manifest.json"),
+        ),
+        patch(f"{deadline.__package__}.job_attachments.download.VFSProcessManager.start"),
+    ):
+        for index, (os_user, os_group) in (
+            (1, ("user-one", "group-one")),
+            (2, ("user-two", "group-two")),
+        ):
+            session_dir = tmp_path / f"session-{index}"
+            session_dir.mkdir()
+            mount_vfs_from_manifests(
+                "test-bucket",
+                {"/some/root/one": manifest},
+                boto3_session=boto3.Session(region_name="us-west-2"),
+                session_dir=session_dir,
+                os_env_vars={},
+                fs_permission_settings=PosixFileSystemPermissionSettings(
+                    os_user, os_group, 0o031, 0o064
+                ),
+                cas_prefix="cas/test",
+            )
+
+    manifest_dir_permissions = [
+        args[2]
+        for args in captured
+        if args[0] == [str(args[1])]  # local_root == the directory being permissioned
+        and Path(args[0][0]).name == VFS_MANIFEST_FOLDER_IN_SESSION
+    ]
+    assert [p.os_user for p in manifest_dir_permissions] == ["user-one", "user-two"]
+    assert [p.os_group for p in manifest_dir_permissions] == ["group-one", "group-two"]
+    assert VFS_MANIFEST_FOLDER_PERMISSIONS.os_user == ""
+    assert VFS_MANIFEST_FOLDER_PERMISSIONS.os_group == ""
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="This VFS test is currently not valid for windows - VFS is a linux only feature currently.",
+)
+def test_mount_vfs_refuses_symlinked_cache_root(test_manifest_one: dict, tmp_path: Path):
+    """A symlinked cache root must not redirect root mkdir outside the session."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    (session_dir / VFS_CACHE_REL_PATH_IN_SESSION).symlink_to(victim, target_is_directory=True)
+    manifest = decode_manifest(json.dumps(test_manifest_one))
+
+    with pytest.raises((OSError, PathOutsideDirectoryError)):
+        mount_vfs_from_manifests(
+            "test-bucket",
+            {"/some/root/one": manifest},
+            boto3_session=boto3.Session(region_name="us-west-2"),
+            session_dir=session_dir,
+            os_env_vars={},
+            fs_permission_settings=PosixFileSystemPermissionSettings(
+                "missing-user", "missing-group", 0o031, 0o064
+            ),
+            cas_prefix="cas/test",
+        )
+
+    assert list(victim.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only ownership path.")
+def test_read_manifest_file_does_not_follow_symlink(tmp_path: Path):
+    victim = tmp_path / "victim.json"
+    victim.write_text("{}")
+    manifest_link = tmp_path / "manifest.json"
+    manifest_link.symlink_to(victim)
+
+    with pytest.raises((OSError, PathOutsideDirectoryError)):
+        _read_manifest_file(manifest_link)
+
+    assert victim.read_text() == "{}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only ownership path.")
+def test_write_manifest_to_temp_file_refuses_symlinked_directory(
+    test_manifest_one: dict, tmp_path: Path, monkeypatch
+):
+    """The merged-manifest write must not follow a symlinked manifest directory."""
+    pwd = pytest.importorskip("pwd")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    manifest_dir = tmp_path / "manifests"
+    manifest_dir.symlink_to(victim, target_is_directory=True)
+    monkeypatch.setattr(
+        os_file_permission,
+        "_should_enforce_untrusted_paths",
+        lambda uid, identity_complete=True: True,
+    )
+    manifest = decode_manifest(json.dumps(test_manifest_one))
+    os_user = pwd.getpwuid(os.getuid()).pw_name
+
+    with pytest.raises(PathOutsideDirectoryError):
+        _write_manifest_to_temp_file(manifest, manifest_dir, os_user=os_user, os_group=None)
+
+    assert list(victim.iterdir()) == []
 
 
 def test_get_manifests_by_session_action_id_task_based():
@@ -3267,9 +3474,13 @@ def test_download_file_allows_path_within_download_dir(tmp_path):
 
     # The download should have been attempted, and the target must stay within the download dir.
     mock_transfer_manager.download.assert_called_once()
-    fileobj_path = mock_transfer_manager.download.call_args.kwargs["fileobj"]
+    fileobj = mock_transfer_manager.download.call_args.kwargs["fileobj"]
+    # POSIX downloads hand the transfer manager an open binary file, not a path.
+    assert not isinstance(fileobj, str)
     resolved_root = str(Path(download_dir).resolve())
-    assert os.path.commonpath([resolved_root, os.path.normpath(fileobj_path)]) == resolved_root
+    written = Path(download_dir) / "a" / "c" / "frame.txt"
+    assert written.is_file()
+    assert os.path.commonpath([resolved_root, str(written.resolve())]) == resolved_root
 
 
 @pytest.mark.skipif(
