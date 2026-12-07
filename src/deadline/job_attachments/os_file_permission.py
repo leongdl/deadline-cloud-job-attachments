@@ -69,6 +69,13 @@ FileSystemPermissionSettings = Union[
     PosixFileSystemPermissionSettings, WindowsFileSystemPermissionSettings
 ]
 
+# The mode open() passes when it creates a file (0o666). The process umask narrows it,
+# so a file created with os.open and this mode gets the same permissions as one created
+# with open(). It is spelled out from stat constants so that its meaning is visible.
+_OPEN_DEFAULT_CREATE_MODE = (
+    stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH
+)
+
 
 def _resolve_untrusted_identity(
     os_user: Optional[str], os_group: Optional[str]
@@ -83,6 +90,9 @@ def _resolve_untrusted_identity(
     """
     uid: Optional[int] = None
     gids: Set[int] = set()
+    if sys.platform == "win32":
+        # Windows has no POSIX identity; report it incomplete so callers fail closed.
+        return uid, gids, False
     complete = True
 
     if os_user:
@@ -121,7 +131,7 @@ def _should_enforce_untrusted_paths(uid: Optional[int], identity_complete: bool 
     An identity that could not be resolved is treated as a boundary: the caller cannot
     prove that a directory is outside the job user's control.
     """
-    if not identity_complete:
+    if not identity_complete or sys.platform == "win32":
         return True
     euid = os.geteuid()
     if euid == 0:
@@ -617,6 +627,9 @@ def _set_fs_permission_for_windows(
 
 def _resolve_gid_for_group(os_group: str) -> int:
     """Resolve a POSIX group name to its gid. Raises AssetSyncError if it does not exist."""
+    if sys.platform == "win32":
+        raise EnvironmentError("This function can only be executed on POSIX systems.")
+
     import grp
 
     try:

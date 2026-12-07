@@ -35,8 +35,18 @@ from deadline.job_attachments.os_file_permission import (
 )
 from deadline.job_attachments.exceptions import PathOutsideDirectoryError
 
+if sys.platform == "win32":
+    pytest.skip("POSIX-only permission pass.", allow_module_level=True)
+
 grp = pytest.importorskip("grp")
 pwd = pytest.importorskip("pwd")
+
+# Directory modes the tests set up on purpose: they model the directories a job user can
+# or cannot write. Spelled out from stat flags so each test says which case it builds.
+_TRUSTED_DIR_MODE = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
+_GROUP_WRITABLE_DIR_MODE = stat.S_IRWXU | stat.S_IRWXG
+_WORLD_WRITABLE_DIR_MODE = stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO
+_STICKY_WORLD_WRITABLE_DIR_MODE = _WORLD_WRITABLE_DIR_MODE | stat.S_ISVTX
 
 
 @pytest.fixture
@@ -176,6 +186,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
                 fs_permission_settings=self._settings(),
             )
         except PathOutsideDirectoryError:
+            # A refusal is a correct outcome; the assertions below check the victim.
             pass
 
         assert stat.S_IMODE(os.lstat(victim).st_mode) == before_victim == 0o700
@@ -207,6 +218,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
                 fs_permission_settings=self._settings(),
             )
         except PathOutsideDirectoryError:
+            # A refusal is a correct outcome; the assertions below check the victim.
             pass
 
         assert stat.S_IMODE(os.lstat(victim).st_mode) == before_victim == 0o700
@@ -261,7 +273,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         session_dir.mkdir(mode=0o770)
         victim = tmp_path / "victim"
         victim.mkdir()
-        os.chmod(victim, 0o755)
+        os.chmod(victim, _TRUSTED_DIR_MODE)
         manifest_dir = session_dir / ".vfs_manifests"
         manifest_dir.symlink_to(victim, target_is_directory=True)
 
@@ -396,7 +408,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         trusted_dir.mkdir(mode=0o755)
         job_area = trusted_temp_dir / "job-area"
         job_area.mkdir()
-        os.chmod(job_area, 0o777)
+        os.chmod(job_area, _WORLD_WRITABLE_DIR_MODE)
         target = job_area / "assets"
         target.mkdir()
         victim_child = target / "file.txt"
@@ -419,7 +431,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         trusted_dir.mkdir(mode=0o755)
         target = trusted_temp_dir / "private" / "tmp"
         target.mkdir(parents=True)
-        os.chmod(target, 0o755)
+        os.chmod(target, _TRUSTED_DIR_MODE)
         link = trusted_dir / "tmp"
         link.symlink_to(target, target_is_directory=True)
 
@@ -451,9 +463,13 @@ class TestSetFsGroupForPosixSymlinkSafety:
             b"\x10\x00\x04\x00\xff\xff\xff\xff"
             b"\x20\x00\x00\x00\xff\xff\xff\xff"
         )
+        # os.setxattr exists only on Linux.
+        setxattr = getattr(os, "setxattr", None)
+        if setxattr is None:
+            pytest.skip("os.setxattr is not available on this platform.")
         try:
-            os.setxattr(directory, "system.posix_acl_access", acl_blob)
-        except (AttributeError, OSError) as e:
+            setxattr(directory, "system.posix_acl_access", acl_blob)
+        except OSError as e:
             pytest.skip(f"Cannot set a POSIX ACL on this platform: {e}")
 
         fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -561,11 +577,11 @@ class TestStickyDirectoryAndContainingDirectory:
 
         sticky = trusted_temp_dir / "sticky-tmp"
         sticky.mkdir()
-        os.chmod(sticky, 0o1777)
+        os.chmod(sticky, _STICKY_WORLD_WRITABLE_DIR_MODE)
         target = trusted_temp_dir / "private" / "data"
         target.mkdir(parents=True)
-        os.chmod(target, 0o755)
-        os.chmod(target.parent, 0o755)
+        os.chmod(target, _TRUSTED_DIR_MODE)
+        os.chmod(target.parent, _TRUSTED_DIR_MODE)
         (sticky / "link").symlink_to(target, target_is_directory=True)
 
         fd, _ = _open_directory_no_untrusted_symlinks(str(sticky / "link"), "ignored", None)
@@ -581,10 +597,10 @@ class TestStickyDirectoryAndContainingDirectory:
 
         sticky = trusted_temp_dir / "sticky-tmp"
         sticky.mkdir()
-        os.chmod(sticky, 0o1777)
+        os.chmod(sticky, _STICKY_WORLD_WRITABLE_DIR_MODE)
         target = sticky / "agent-owned"
         target.mkdir()
-        os.chmod(target, 0o755)
+        os.chmod(target, _TRUSTED_DIR_MODE)
         trusted_dir = trusted_temp_dir / "opt"
         trusted_dir.mkdir(mode=0o755)
         (trusted_dir / "link").symlink_to(target, target_is_directory=True)
@@ -607,10 +623,10 @@ class TestStickyDirectoryAndContainingDirectory:
 
         outside = trusted_temp_dir / "outside"
         outside.mkdir()
-        os.chmod(outside, 0o755)
+        os.chmod(outside, _TRUSTED_DIR_MODE)
         session = trusted_temp_dir / "session"
         session.mkdir()
-        os.chmod(session, 0o770)
+        os.chmod(session, _GROUP_WRITABLE_DIR_MODE)
         (session / "assets").symlink_to(outside, target_is_directory=True)
 
         with pytest.raises(PathOutsideDirectoryError):
@@ -625,10 +641,10 @@ class TestStickyDirectoryAndContainingDirectory:
 
         outside = trusted_temp_dir / "outside"
         outside.mkdir()
-        os.chmod(outside, 0o755)
+        os.chmod(outside, _TRUSTED_DIR_MODE)
         session = trusted_temp_dir / "session"
         session.mkdir()
-        os.chmod(session, 0o770)
+        os.chmod(session, _GROUP_WRITABLE_DIR_MODE)
         (session / "assets").symlink_to(outside, target_is_directory=True)
 
         fd, _ = _open_directory_no_untrusted_symlinks(str(session / "assets"), "ignored", None)

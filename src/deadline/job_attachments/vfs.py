@@ -6,6 +6,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 import threading
@@ -21,6 +22,7 @@ from .exceptions import (
 )
 
 from .os_file_permission import (
+    _OPEN_DEFAULT_CREATE_MODE,
     PosixFileSystemPermissionSettings,
     _open_directory_no_untrusted_symlinks,
     _resolve_gid_for_group,
@@ -140,10 +142,13 @@ class VFSProcessManager(object):
         onto another file. O_NONBLOCK plus an fstat check keeps a FIFO from blocking the
         agent. Hard-linked pid files are rejected because they alias another inode.
         """
+        if sys.platform == "win32":
+            raise EnvironmentError("The VFS is only supported on POSIX systems.")
         fd = os.open(
             DEADLINE_VFS_PID_FILE_NAME,
             flags | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
-            0o666,
+            # Only used with O_CREAT; the umask narrows it as it did for open().
+            _OPEN_DEFAULT_CREATE_MODE,
             dir_fd=session_fd,
         )
         try:
@@ -290,6 +295,7 @@ class VFSProcessManager(object):
                 try:
                     os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
                 except OSError:
+                    # Best effort: the warning above already reports the refusal.
                     pass
                 return
             try:
@@ -303,6 +309,7 @@ class VFSProcessManager(object):
                 try:
                     os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
                 except OSError:
+                    # Best effort: the warning above already reports the refusal.
                     pass
                 return
             # The total wait across all mounts is bounded, so a pid file full of
@@ -322,6 +329,7 @@ class VFSProcessManager(object):
             try:
                 os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
             except FileNotFoundError:
+                # Already removed, which is the state this step wants.
                 pass
         finally:
             os.close(session_fd)
@@ -763,6 +771,8 @@ class VFSProcessManager(object):
         point under the job-writable session directory cannot be redirected through a
         symbolic link to another location.
         """
+        if sys.platform == "win32":
+            raise EnvironmentError("The VFS is only supported on POSIX systems.")
         if os_user is None:
             try:
                 import pwd
@@ -827,6 +837,8 @@ class VFSProcessManager(object):
             log.error(f"Manifest not found at {self._manifest_path}")
             return
         if self._os_group is not None:
+            if sys.platform == "win32":
+                raise EnvironmentError("The VFS is only supported on POSIX systems.")
             gid = _resolve_gid_for_group(self._os_group)
             manifest_dir = os.path.dirname(self._manifest_path) or "."
             manifest_name = os.path.basename(self._manifest_path)

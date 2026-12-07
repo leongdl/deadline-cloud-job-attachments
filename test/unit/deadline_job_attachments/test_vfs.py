@@ -627,8 +627,8 @@ class TestVFSProcessmanager:
             os_env_vars={"AWS_PROFILE": "test-profile"},
         )
 
+        # start() refuses to launch over an existing mount, so is_mount reports none.
         with (
-            # start() refuses to launch over an existing mount.
             patch.object(VFSProcessManager, "is_mount", return_value=False),
             patch(
                 f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.find_vfs",
@@ -1196,6 +1196,9 @@ class TestVfsPidFileSecurity:
         assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o600
 
     def test_fifo_pid_file_does_not_hang(self, tmp_path: Path):
+        # The skipif mark already skips this on Windows; this guard tells mypy.
+        if sys.platform == "win32":
+            pytest.skip("POSIX only.")
         session_dir = self._make_session(tmp_path)
         os.mkfifo(session_dir / DEADLINE_VFS_PID_FILE_NAME)
 
@@ -1236,8 +1239,8 @@ class TestVfsPidFileSecurity:
             os_user="test-user",
             os_env_vars={},
         )
+        # start() refuses to launch over an existing mount, so is_mount reports none.
         with (
-            # start() refuses to launch over an existing mount.
             patch.object(VFSProcessManager, "is_mount", return_value=False),
             patch(
                 f"{deadline.__package__}.job_attachments.vfs._find_sudo",
@@ -1390,8 +1393,8 @@ class TestVfsPidFileRobustness:
             os_user="test-user",
             os_env_vars={},
         )
+        # start() refuses to launch over an existing mount, so is_mount reports none.
         with (
-            # start() refuses to launch over an existing mount.
             patch.object(VFSProcessManager, "is_mount", return_value=False),
             patch(
                 f"{deadline.__package__}.job_attachments.vfs._find_sudo",

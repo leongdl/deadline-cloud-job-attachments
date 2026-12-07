@@ -18,6 +18,9 @@ from deadline.job_attachments import os_file_permission
 from deadline.job_attachments.exceptions import PathOutsideDirectoryError
 from deadline.job_attachments.vfs import VFSProcessManager
 
+if sys.platform == "win32":
+    pytest.skip("POSIX-only ownership path.", allow_module_level=True)
+
 grp = pytest.importorskip("grp")
 pwd = pytest.importorskip("pwd")
 
@@ -58,6 +61,7 @@ class TestVfsSymlinkSafety:
         try:
             manager.set_manifest_owner()
         except (OSError, PathOutsideDirectoryError):
+            # A refusal is a correct outcome; the assertion below checks the victim.
             pass
 
         assert stat.S_IMODE(os.lstat(victim).st_mode) == before_mode == 0o600, (
@@ -86,6 +90,7 @@ class TestVfsSymlinkSafety:
         try:
             manager.set_manifest_owner()
         except (OSError, PathOutsideDirectoryError):
+            # A refusal is a correct outcome; the assertion below checks the victim.
             pass
 
         assert stat.S_IMODE(os.lstat(victim_dir / "manifest.json").st_mode) == 0o600

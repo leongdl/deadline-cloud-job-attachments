@@ -793,6 +793,9 @@ class TestFullDownload:
         manifest = decode_manifest(manifest_str)
         manifests_by_root = {str(tmp_path): manifest}
 
+        # The skipif mark already skips this on Windows; this guard tells mypy.
+        if sys.platform == "win32":
+            pytest.skip("POSIX only.")
         import grp
 
         own_gid = os.getgid()
@@ -2630,7 +2633,9 @@ def test_mount_vfs_from_manifests(
     manifest_two = decode_manifest(json.dumps(test_manifest_two))
     merged_decoded = decode_manifest(json.dumps(merged_manifest))
     temp_dir = tempfile.TemporaryDirectory()
-    temp_dir_path = Path(temp_dir.name)
+    # "test-user" does not resolve, so the walker refuses every symbolic link in the
+    # path. Use the canonical path: the macOS temp directory is below the /var link.
+    temp_dir_path = Path(os.path.realpath(temp_dir.name))
     manifests_by_root = {"/some/root/one": manifest_one, "/some/root/two": manifest_two}
     fs_permissions = PosixFileSystemPermissionSettings("test-user", "test-group", 0o31, 0o66)
     manifest_permissions = PosixFileSystemPermissionSettings(
@@ -2734,6 +2739,9 @@ def test_mount_vfs_from_manifests_applies_permissions_to_directory_cache(
     cas_prefix the real _set_fs_group must accept that directory target and apply
     file_mode to it (and dir_mode to its parents).
     """
+    # The skipif mark already skips this on Windows; this guard tells mypy.
+    if sys.platform == "win32":
+        pytest.skip("POSIX only.")
     grp = pytest.importorskip("grp")
     pwd = pytest.importorskip("pwd")
     os_user = pwd.getpwuid(os.getuid()).pw_name
@@ -2878,6 +2886,9 @@ def test_write_manifest_to_temp_file_refuses_symlinked_directory(
     test_manifest_one: dict, tmp_path: Path, monkeypatch
 ):
     """The merged-manifest write must not follow a symlinked manifest directory."""
+    # The skipif mark already skips this on Windows; this guard tells mypy.
+    if sys.platform == "win32":
+        pytest.skip("POSIX only.")
     pwd = pytest.importorskip("pwd")
     victim = tmp_path / "victim"
     victim.mkdir()
