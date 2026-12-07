@@ -141,6 +141,21 @@ def _should_enforce_untrusted_paths(uid: Optional[int], identity_complete: bool 
     return euid != uid
 
 
+def _has_privilege_boundary(os_user: Optional[str], os_group: Optional[str]) -> bool:
+    """
+    Whether this process must guard its file writes against the job user.
+
+    True on POSIX when the process runs as root, or as a user other than ``os_user``,
+    or when ``os_user``/``os_group`` cannot be resolved. A process that runs as the job
+    user, such as the CLI or the worker agent's job-user download step, has nothing to
+    protect from it and keeps the path-based file operations.
+    """
+    if sys.platform == "win32":
+        return False
+    uid, _, identity_complete = _resolve_untrusted_identity(os_user, os_group)
+    return _should_enforce_untrusted_paths(uid, identity_complete)
+
+
 def _has_posix_acl(fd: int) -> bool:
     """Whether ``fd`` has a POSIX access ACL, which can grant write beyond the mode bits."""
     getxattr = getattr(os, "getxattr", None)

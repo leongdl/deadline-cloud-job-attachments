@@ -13,7 +13,6 @@ import posixpath
 import re
 import secrets
 import stat
-import sys
 import time
 from collections import defaultdict
 from copy import copy
@@ -75,6 +74,8 @@ from .os_file_permission import (
     FileSystemPermissionSettings,
     PosixFileSystemPermissionSettings,
     WindowsFileSystemPermissionSettings,
+    _OPEN_DEFAULT_CREATE_MODE,
+    _has_privilege_boundary,
     _open_directory_no_untrusted_symlinks,
     _reject_parent_references,
     _set_fs_group_for_posix,
@@ -420,9 +421,16 @@ def _get_new_copy_file_path(
     return local_file_name
 
 
-def _use_secure_download_writes() -> bool:
-    """Whether downloads are written through the descriptor-relative POSIX path."""
-    return sys.platform != "win32"
+def _use_secure_download_writes(os_user: Optional[str], os_group: Optional[str]) -> bool:
+    """
+    Whether downloads are written through the descriptor-relative POSIX path.
+
+    That path keeps a less privileged job user from redirecting this process's writes
+    through a symbolic link, so it is used only across a privilege boundary (see
+    ``_has_privilege_boundary``). Callers without one keep the path-based writes, which
+    also work on file systems without hard links or stable inode numbers (exFAT, FAT32).
+    """
+    return _has_privilege_boundary(os_user, os_group)
 
 
 _DOWNLOAD_FILE_OPEN_FLAGS = (
@@ -436,16 +444,78 @@ _DOWNLOAD_FILE_OPEN_FLAGS = (
 _PUBLISH_RENAME = "rename"
 """Publish by renaming the temporary entry over the final name (OVERWRITE)."""
 _PUBLISH_LINK_SKIP = "link-skip"
-"""Publish by linking the temporary entry to an absent final name; skip if it appeared."""
+"""Publish under an absent final name; skip if it appeared during the download."""
 _PUBLISH_LINK_COPY = "link-copy"
-"""Publish by linking the temporary entry to a free copy name; pick the next if taken."""
+"""Publish under a free copy name; pick the next if it was taken."""
 
 _MAX_COPY_PUBLISH_ATTEMPTS = 100
 """How many copy names a CREATE_COPY publish tries before it gives up."""
 
+_HARD_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EMLINK", None),
+    )
+    if code is not None
+)
+"""
+Errors from os.link that mean the file system has no hard links for this file. FAT32
+on Linux returns EPERM, and exFAT on macOS returns ENOTSUP.
+"""
+
 
 def _new_download_temp_name() -> str:
     return f".deadline-download-{secrets.token_hex(8)}"
+
+
+def _has_stable_inode_identity(dir_fd: int, name: str, file_stat: os.stat_result) -> bool:
+    """
+    Whether lstat of ``name`` reports the same inode as fstat of the file just created.
+
+    Some file systems (exFAT on macOS) report a placeholder inode number from fstat and
+    the real one from lstat, so the two never match. On those, a created entry is
+    matched by its type, link count and size instead; see ``_entry_matches_open_file``.
+    """
+    try:
+        entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    if (entry_stat.st_dev, entry_stat.st_ino) == (file_stat.st_dev, file_stat.st_ino):
+        return True
+    download_logger.debug(
+        f"lstat and fstat report different inodes for {name}; matching the download by "
+        "type, link count and size because this file system has no stable inode numbers."
+    )
+    return False
+
+
+def _entry_matches_open_file(dir_fd: int, name: str, file_fd: int, inode_identity: bool) -> bool:
+    """
+    Whether the directory entry ``name`` still refers to the file open at ``file_fd``.
+
+    With ``inode_identity`` the device and inode numbers must match. Without it the
+    entry must be a regular file with one link and the size of the open file. That
+    weaker test still refuses a symbolic link, a hard link to another file and a
+    special file, so publishing the entry cannot redirect a write. A job user who
+    replaces the temporary entry with a regular file of the same size gets that file
+    published, which gives it nothing it could not write under the final name anyway.
+    """
+    try:
+        entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        file_stat = os.fstat(file_fd)
+    except OSError:
+        return False
+    if inode_identity:
+        return (entry_stat.st_dev, entry_stat.st_ino) == (file_stat.st_dev, file_stat.st_ino)
+    return (
+        stat.S_ISREG(entry_stat.st_mode)
+        and entry_stat.st_nlink == 1
+        and entry_stat.st_size == file_stat.st_size
+    )
 
 
 class _SecureDownloadTarget:
@@ -467,10 +537,12 @@ class _SecureDownloadTarget:
       ``linkat`` (no AT_SYMLINK_FOLLOW), which fails if the final name exists, and then
       unlink the temporary entry. The final name is never replaced. If it appeared
       while the download ran, SKIP discards the download and CREATE_COPY moves on to
-      the next copy name.
+      the next copy name. On a file system without hard links, an exclusive create
+      reserves the final name instead and the temporary entry is renamed over it.
 
     The object owns the directory descriptor, the file object, and a duplicate file
-    descriptor used for the timestamp update. ``commit`` or ``abort`` releases them.
+    descriptor used for the timestamp update and the identity checks. ``commit`` or
+    ``abort`` releases them.
     """
 
     def __init__(
@@ -488,6 +560,8 @@ class _SecureDownloadTarget:
         self._write_name = write_name
         self._publish_mode = publish_mode
         self._next_copy_name = next_copy_name
+        self._hard_links_supported = True
+        self._inode_identity = True
         self.path = path
         self._closed = False
         try:
@@ -496,9 +570,9 @@ class _SecureDownloadTarget:
                 raise PathOutsideDirectoryError(
                     f"The download destination is not a regular, single-link file: {path}"
                 )
-            self._file_stat = file_stat
-            # A duplicate descriptor keeps the file reachable for os.utime even if the
-            # transfer library closes the file object it is given.
+            self._inode_identity = _has_stable_inode_identity(dir_fd, write_name, file_stat)
+            # A duplicate descriptor keeps the file reachable for os.utime and the
+            # identity checks even if the transfer library closes the file object.
             self._utime_fd = os.dup(file_fd)
             try:
                 self.fileobj: BinaryIO = os.fdopen(file_fd, "wb")
@@ -508,21 +582,22 @@ class _SecureDownloadTarget:
         except BaseException:
             # The entry was created by this download. Remove it (only if the name still
             # refers to the file that was created) so a failed setup leaves no orphan.
-            self._unlink_created_entry(dir_fd, write_name, file_fd)
+            if _entry_matches_open_file(dir_fd, write_name, file_fd, self._inode_identity):
+                self._unlink_quietly(dir_fd, write_name)
             try:
                 os.close(file_fd)
             except OSError:
+                # The descriptor is already unusable; the original error is re-raised.
                 pass
             raise
 
     @staticmethod
-    def _unlink_created_entry(dir_fd: int, write_name: str, file_fd: int) -> None:
+    def _unlink_quietly(dir_fd: int, name: str) -> None:
         try:
-            created = os.fstat(file_fd)
-            entry = os.stat(write_name, dir_fd=dir_fd, follow_symlinks=False)
-            if (entry.st_dev, entry.st_ino) == (created.st_dev, created.st_ino):
-                os.unlink(write_name, dir_fd=dir_fd)
+            os.unlink(name, dir_fd=dir_fd)
         except OSError:
+            # Cleanup is best effort: the entry may already be gone. Unlink never
+            # follows a link, so a failure here cannot affect a file outside the tree.
             pass
 
     def reset(self) -> None:
@@ -571,7 +646,7 @@ class _SecureDownloadTarget:
                 )
                 published = True
             else:
-                published = self._publish_by_link()
+                published = self._publish_without_replacing()
         except BaseException:
             self.abort()
             raise
@@ -581,18 +656,39 @@ class _SecureDownloadTarget:
         self._release()
         return True
 
-    def _publish_by_link(self) -> bool:
-        """Link the temporary entry to the final name without replacing it."""
+    def _claim_final_name(self) -> None:
+        """
+        Make the final name refer to the download, failing with FileExistsError if any
+        entry already has it. A hard link does it in one step. Without hard links, an
+        exclusive create reserves the name and never follows a link there.
+        """
+        if self._hard_links_supported:
+            os.link(
+                self._write_name,
+                self._final_name,
+                src_dir_fd=self._dir_fd,
+                dst_dir_fd=self._dir_fd,
+                follow_symlinks=False,
+            )
+            return
+        reservation_fd = os.open(
+            self._final_name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=self._dir_fd,
+        )
+        os.close(reservation_fd)
+
+    def _publish_without_replacing(self) -> bool:
+        """Publish under a final name that no other entry had when it was claimed."""
         attempts = 0
         while True:
             try:
-                os.link(
-                    self._write_name,
-                    self._final_name,
-                    src_dir_fd=self._dir_fd,
-                    dst_dir_fd=self._dir_fd,
-                    follow_symlinks=False,
-                )
+                self._claim_final_name()
                 break
             except FileExistsError:
                 if self._publish_mode == _PUBLISH_LINK_SKIP:
@@ -602,6 +698,30 @@ class _SecureDownloadTarget:
                     raise
                 self._final_name = self._next_copy_name()
                 self.path = self.path.with_name(self._final_name)
+            except OSError as e:
+                if not self._hard_links_supported or e.errno not in _HARD_LINK_UNSUPPORTED_ERRNOS:
+                    raise
+                download_logger.debug(
+                    f"Hard links are not available next to {self.path} ({e}); reserving "
+                    "the final name with an exclusive create instead."
+                )
+                self._hard_links_supported = False
+
+        if not self._hard_links_supported:
+            # Rename replaces the reservation's directory entry and never follows a
+            # link. If the reservation was swapped meanwhile, only that entry goes.
+            try:
+                os.rename(
+                    self._write_name,
+                    self._final_name,
+                    src_dir_fd=self._dir_fd,
+                    dst_dir_fd=self._dir_fd,
+                )
+            except BaseException:
+                self._remove_empty_reservation()
+                raise
+            return True
+
         try:
             os.unlink(self._write_name, dir_fd=self._dir_fd)
         except OSError as e:
@@ -612,6 +732,15 @@ class _SecureDownloadTarget:
             )
         return True
 
+    def _remove_empty_reservation(self) -> None:
+        """Remove the final-name reservation after a failed rename, if it is still one."""
+        try:
+            entry_stat = os.stat(self._final_name, dir_fd=self._dir_fd, follow_symlinks=False)
+        except OSError:
+            return
+        if stat.S_ISREG(entry_stat.st_mode) and entry_stat.st_size == 0:
+            self._unlink_quietly(self._dir_fd, self._final_name)
+
     def abort(self) -> None:
         """Remove the entry this download created, if it is still the same file."""
         if self._closed:
@@ -620,24 +749,18 @@ class _SecureDownloadTarget:
             if not self.fileobj.closed:
                 self.fileobj.close()
         except OSError:
+            # The file is being discarded, so a failed flush loses nothing.
             pass
         try:
             if self._entry_is_written_file():
-                os.unlink(self._write_name, dir_fd=self._dir_fd)
-        except OSError:
-            pass
+                self._unlink_quietly(self._dir_fd, self._write_name)
         finally:
             self._release()
 
     def _entry_is_written_file(self) -> bool:
         """Whether the write name still refers to the file this download created."""
-        try:
-            entry_stat = os.stat(self._write_name, dir_fd=self._dir_fd, follow_symlinks=False)
-        except OSError:
-            return False
-        return (entry_stat.st_dev, entry_stat.st_ino) == (
-            self._file_stat.st_dev,
-            self._file_stat.st_ino,
+        return _entry_matches_open_file(
+            self._dir_fd, self._write_name, self._utime_fd, self._inode_identity
         )
 
 
@@ -651,8 +774,16 @@ def _entry_exists_at(dir_fd: int, name: str) -> bool:
 
 
 def _create_download_file_at(dir_fd: int, name: str) -> int:
-    """Create ``name`` below ``dir_fd`` exclusively, never following a link there."""
-    return os.open(name, _DOWNLOAD_FILE_OPEN_FLAGS | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=dir_fd)
+    """
+    Create ``name`` below ``dir_fd`` exclusively, never following a link there. The
+    umask applies to the mode, as it does for the path-based download.
+    """
+    return os.open(
+        name,
+        _DOWNLOAD_FILE_OPEN_FLAGS | os.O_CREAT | os.O_EXCL,
+        _OPEN_DEFAULT_CREATE_MODE,
+        dir_fd=dir_fd,
+    )
 
 
 def _open_secure_download_target(
@@ -695,7 +826,7 @@ def _open_secure_download_target(
             "download and choose a valid local path when prompted."
         ) from e
 
-    publish_mode = _PUBLISH_RENAME
+    publish_mode: str
     next_copy_name: Optional[Callable[[], str]] = None
     try:
         final_name = name
@@ -842,11 +973,13 @@ def download_file(
     Downloads a file from the S3 bucket to the local directory. `modified_time_override` is ignored if the manifest
     version used supports timestamps.
 
-    On POSIX the file is created relative to a securely opened parent directory and
-    written through that descriptor, so a symbolic link raced into the destination
-    path cannot redirect the write. ``os_user``/``os_group`` name the job user whose
-    links are untrusted; when they are None and this process runs as root, every
-    symbolic link in the destination's parent path is refused.
+    When this process has a privilege boundary against the job user (it runs as root,
+    or as a user other than ``os_user``), the file is created relative to a securely
+    opened parent directory and written through that descriptor, so a symbolic link
+    raced into the destination path cannot redirect the write. ``os_user``/``os_group``
+    name the job user whose links are untrusted; when they are None and this process
+    runs as root, every symbolic link in the destination's parent path is refused. A
+    process that runs as the job user writes by path, as before.
 
     Returns a tuple of (size in bytes, filename) of the downloaded file.
     - The file size of 0 means that this file comes from a manifest version that does not provide file sizes.
@@ -886,7 +1019,7 @@ def download_file(
 
     secure_target: Optional[_SecureDownloadTarget] = None
     download_target: Union[str, BinaryIO]
-    if _use_secure_download_writes():
+    if _use_secure_download_writes(os_user, os_group):
         # The containment check above is path-based. The descriptor-relative open is
         # what prevents a symlink raced into the path from redirecting the write.
         secure_target = _open_secure_download_target(
@@ -943,7 +1076,8 @@ def _prepare_path_download_target(
     collision_file_dict: DefaultDict[str, int],
 ) -> Tuple[Path, bool]:
     """
-    Path-based conflict handling for platforms without O_NOFOLLOW (Windows).
+    Path-based conflict handling, used on Windows and by callers without a privilege
+    boundary against the job user (see ``_use_secure_download_writes``).
 
     Returns (path, skipped).
     """

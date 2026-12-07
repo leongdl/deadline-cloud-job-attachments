@@ -2105,12 +2105,6 @@ class TestFullDownload:
         )
         assert copy_len >= WINDOWS_MAX_PATH_LENGTH, f"Copy should become long path: {copy_len}"
 
-        if not expect_unc_prefix:
-            # POSIX downloads create the destination relative to a directory descriptor,
-            # so the conflict must exist on disk rather than through a patched is_file.
-            Path(base_dir).mkdir(parents=True, exist_ok=True)
-            original_file.write_text("existing\n")
-
         # Create test file path object for the manifest
         file_path = ManifestPathv2023_03_03(
             path=f"{long_base_name}.txt", hash="testhash", size=1, mtime=1234000000
@@ -2151,7 +2145,7 @@ class TestFullDownload:
             patch("os.utime"),
         ):
             # Call download_file with CREATE_COPY resolution
-            _, downloaded_path = download_file(
+            download_file(
                 file_path,
                 HashAlgorithm.XXH128,
                 str(base_dir),
@@ -2173,12 +2167,6 @@ class TestFullDownload:
                 fileobj_path = download_call.args[2]
             else:
                 fileobj_path = download_call.kwargs.get("fileobj", "")
-            if not expect_unc_prefix:
-                # POSIX passes an open binary file object; the path is the returned one.
-                assert not isinstance(fileobj_path, str)
-                fileobj_path = str(downloaded_path)
-                assert Path(fileobj_path).is_file()
-                assert original_file.read_text() == "existing\n"
 
             # Platform-specific path format validation
             if expect_unc_prefix:
@@ -3485,13 +3473,9 @@ def test_download_file_allows_path_within_download_dir(tmp_path):
 
     # The download should have been attempted, and the target must stay within the download dir.
     mock_transfer_manager.download.assert_called_once()
-    fileobj = mock_transfer_manager.download.call_args.kwargs["fileobj"]
-    # POSIX downloads hand the transfer manager an open binary file, not a path.
-    assert not isinstance(fileobj, str)
+    fileobj_path = mock_transfer_manager.download.call_args.kwargs["fileobj"]
     resolved_root = str(Path(download_dir).resolve())
-    written = Path(download_dir) / "a" / "c" / "frame.txt"
-    assert written.is_file()
-    assert os.path.commonpath([resolved_root, str(written.resolve())]) == resolved_root
+    assert os.path.commonpath([resolved_root, os.path.normpath(fileobj_path)]) == resolved_root
 
 
 @pytest.mark.skipif(

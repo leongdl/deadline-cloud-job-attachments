@@ -48,17 +48,6 @@ class TestIncrementalDownloadLongPath:
         )
         assert copy_len >= WINDOWS_MAX_PATH_LENGTH, f"Copy should become long path: {copy_len}"
 
-        if not expect_unc_prefix:
-            # POSIX downloads create the destination relative to a directory descriptor,
-            # so the conflict must exist on disk rather than through a patched is_file.
-            Path(base_dir).mkdir(parents=True, exist_ok=True)
-            original_file.write_text("existing\n")
-
-        def _write_downloaded_bytes(**kwargs):
-            # The secure POSIX path verifies the size through the open descriptor.
-            if kwargs.get("fileobj") is not None:
-                kwargs["fileobj"].write(b"x" * 100)
-
         # Create test file path object for the manifest - path should be absolute
         file_path = ManifestPath(
             path=str(original_file), hash="testhash", size=100, mtime=1234000000
@@ -98,7 +87,6 @@ class TestIncrementalDownloadLongPath:
                 return_value=100,  # Return the same size as file.size to pass validation
             ),
         ):
-            mock_download_get_object.side_effect = _write_downloaded_bytes
             # Call _download_file with CREATE_COPY resolution
             _download_file(
                 file=file_path,
@@ -121,10 +109,6 @@ class TestIncrementalDownloadLongPath:
             # Get local_file_path from kwargs
             local_file_path = download_call.kwargs.get("local_file_path", "")
             fileobj_path = str(local_file_path)
-            if not expect_unc_prefix:
-                assert download_call.kwargs.get("fileobj") is not None
-                assert Path(fileobj_path).is_file()
-                assert original_file.read_text() == "existing\n"
 
             # Platform-specific path format validation
             if expect_unc_prefix:

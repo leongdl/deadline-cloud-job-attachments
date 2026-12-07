@@ -17,7 +17,6 @@ import logging
 import re
 import os
 import concurrent.futures
-import sys
 from threading import Lock
 from pathlib import Path
 import posixpath
@@ -37,6 +36,7 @@ from ..download import (
     _ensure_paths_within_directory,
     _open_secure_download_target,
     _SecureDownloadTarget,
+    _use_secure_download_writes,
     S3_DOWNLOAD_MAX_CONCURRENCY,
 )
 from ..asset_manifests import (
@@ -658,11 +658,13 @@ def _download_file(
     """
     Downloads a file from the S3 bucket to the local directory.
 
-    On POSIX the destination is created relative to a securely opened parent
-    directory and written through that descriptor, so a symbolic link raced into the
-    path cannot redirect the write or the timestamp update. This module has no job
-    identity, so ``os_user``/``os_group`` default to None: a root caller then refuses
-    every symbolic link in the parent path, and a same-user caller keeps its layout.
+    When this process has a privilege boundary against the job user (see
+    ``download._use_secure_download_writes``), the destination is created relative to
+    a securely opened parent directory and written through that descriptor, so a
+    symbolic link raced into the path cannot redirect the write or the timestamp
+    update. This module has no job identity, so ``os_user``/``os_group`` default to
+    None: a root caller then refuses every symbolic link in the parent path, and a
+    non-root caller writes by path as before.
 
     Args:
         file: A BaseManifestPath whose path is a local absolute path.
@@ -682,7 +684,7 @@ def _download_file(
 
     s3_key = f"{cas_prefix}/{file.hash}.{hash_algorithm.value}"
 
-    if sys.platform != "win32":
+    if _use_secure_download_writes(os_user, os_group):
         # Re-validate right before the write: the path must be absolute with no ".."
         # component, so it cannot step outside the root it was validated against.
         if not os.path.isabs(file.path) or ".." in Path(file.path).parts:

@@ -6,10 +6,17 @@ A root worker agent downloads job attachments into a session directory the job u
 can write. The destination path must not be resolved by path at write time: a job
 user who races a symbolic link into the path could otherwise redirect a root write,
 truncation, or timestamp update onto a file outside the download tree.
+
+The descriptor-relative path runs only when the process has a privilege boundary
+against the job user (``download._use_secure_download_writes``). The suite runs as an
+ordinary user, so an autouse fixture models the boundary; ``TestSecureWriteGate`` tests
+the decision itself.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import io
 import json
 import os
@@ -17,7 +24,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, DefaultDict, List, Optional
+from typing import Any, Callable, DefaultDict, Iterator, List, Optional
 from unittest.mock import MagicMock, patch
 
 import boto3
@@ -47,6 +54,16 @@ from deadline.job_attachments.os_file_permission import PosixFileSystemPermissio
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="The descriptor-relative write path is POSIX-only."
 )
+
+_REAL_USE_SECURE_DOWNLOAD_WRITES = download._use_secure_download_writes
+
+
+@pytest.fixture(autouse=True)
+def _privilege_boundary(monkeypatch):
+    """Model a root agent downloading for a distinct job user."""
+    monkeypatch.setattr(download, "_use_secure_download_writes", lambda *args: True)
+    monkeypatch.setattr(_manifest_s3_downloads, "_use_secure_download_writes", lambda *args: True)
+
 
 PAYLOAD = b"downloaded-bytes"
 MANIFEST_MTIME_US = 1234000000  # 1234 seconds
@@ -887,7 +904,7 @@ class KillingTransferManager:
 file = ManifestPath(path="frame.txt", hash="a" * 32, size=16, mtime=1234000000)
 with patch.object(download, "get_s3_client"), patch.object(
     download, "get_s3_transfer_manager", return_value=KillingTransferManager()
-):
+), patch.object(download, "_use_secure_download_writes", return_value=True):
     download.download_file(
         file,
         HashAlgorithm.XXH128,
@@ -1081,3 +1098,347 @@ class TestAtomicPublish:
 
         assert dest.read_text() == "someone else's file\n"
         assert [p.name for p in tmp_path.iterdir()] == ["frame.txt"]
+
+
+class TestSecureWriteGate:
+    """The descriptor-relative path is for callers with a privilege boundary only."""
+
+    @pytest.fixture(autouse=True)
+    def _real_gate(self, monkeypatch):
+        monkeypatch.setattr(
+            download, "_use_secure_download_writes", _REAL_USE_SECURE_DOWNLOAD_WRITES
+        )
+        monkeypatch.setattr(
+            _manifest_s3_downloads,
+            "_use_secure_download_writes",
+            _REAL_USE_SECURE_DOWNLOAD_WRITES,
+        )
+
+    def _own_user(self) -> str:
+        # The module is skipped on Windows; this guard tells mypy.
+        if sys.platform == "win32":
+            pytest.skip("POSIX only.")
+        pwd = pytest.importorskip("pwd")
+        return pwd.getpwuid(os.getuid()).pw_name
+
+    def test_same_user_has_no_boundary(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        monkeypatch.setattr(
+            os_file_permission,
+            "_resolve_untrusted_identity",
+            lambda user, group: (1000, {1000}, True),
+        )
+        assert not download._use_secure_download_writes("job-user", "job-group")
+
+    def test_non_root_without_identity_has_no_boundary(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        assert not download._use_secure_download_writes(None, None)
+
+    def test_root_without_identity_has_a_boundary(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        assert download._use_secure_download_writes(None, None)
+
+    def test_root_with_a_job_user_has_a_boundary(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            os_file_permission,
+            "_resolve_untrusted_identity",
+            lambda user, group: (1000, {1000}, True),
+        )
+        assert download._use_secure_download_writes("job-user", "job-group")
+
+    def test_other_non_root_job_user_has_a_boundary(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        monkeypatch.setattr(
+            os_file_permission,
+            "_resolve_untrusted_identity",
+            lambda user, group: (2000, {2000}, True),
+        )
+        assert download._use_secure_download_writes("job-user", "job-group")
+
+    def test_unresolvable_job_user_fails_closed(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        assert download._use_secure_download_writes("no-such-user-for-ja-tests", None)
+
+    @pytest.mark.parametrize(
+        "resolution",
+        [
+            FileConflictResolution.SKIP,
+            FileConflictResolution.CREATE_COPY,
+            FileConflictResolution.OVERWRITE,
+        ],
+    )
+    def test_same_user_download_writes_by_path(self, tmp_path, resolution):
+        """The CLI and the agent's job-user download step keep the path-based write."""
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        transfer = MagicMock()
+
+        def write_path(bucket, key, fileobj, subscribers):
+            assert isinstance(fileobj, str), "a same-user download must pass a path"
+            Path(fileobj).write_bytes(PAYLOAD)
+            return MagicMock()
+
+        transfer.download.side_effect = write_path
+
+        size, written = _run_download_file(
+            download_dir, "frame.txt", transfer, resolution, os_user=self._own_user()
+        )
+
+        assert size == len(PAYLOAD)
+        assert written == download_dir / "frame.txt"
+        assert written.read_bytes() == PAYLOAD
+        assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
+
+    def test_same_user_incremental_download_writes_by_path(self, tmp_path):
+        dest = tmp_path / "outputs" / "frame.txt"
+        dest.parent.mkdir()
+        with patch.object(_manifest_s3_downloads, "_open_secure_download_target") as secure_open:
+            TestIncrementalDownloadSymlinkSafety()._download(
+                dest, FileConflictResolution.CREATE_COPY
+            )
+        secure_open.assert_not_called()
+        assert dest.read_bytes() == PAYLOAD
+
+
+def _without_hard_links(monkeypatch, error: int = errno.ENOTSUP) -> List[int]:
+    """Make os.link fail the way exFAT (ENOTSUP) or FAT32 on Linux (EPERM) does."""
+    calls: List[int] = []
+
+    def no_link(*args, **kwargs):
+        calls.append(1)
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(os, "link", no_link)
+    return calls
+
+
+@contextlib.contextmanager
+def _placeholder_fstat_inodes() -> Iterator[None]:
+    """
+    Make fstat report one placeholder inode for every file while lstat reports the real
+    one, as exFAT on macOS does. A context manager rather than a monkeypatch, so that
+    fstat is restored before pytest removes tmp_path (rmtree compares fstat and lstat).
+    """
+    real_fstat = os.fstat
+
+    def placeholder_fstat(fd):
+        result = real_fstat(fd)
+        fields = list(result[:10])
+        fields[1] = 1
+        return os.stat_result(
+            fields,
+            {"st_atime": result.st_atime, "st_mtime": result.st_mtime, "st_ctime": result.st_ctime},
+        )
+
+    with patch.object(os, "fstat", placeholder_fstat):
+        yield
+
+
+class TestFileSystemsWithoutHardLinksOrStableInodes:
+    """exFAT and FAT32 have no hard links, and exFAT on macOS has no stable inodes."""
+
+    @pytest.mark.parametrize("error", [errno.ENOTSUP, errno.EPERM])
+    @pytest.mark.parametrize(
+        "resolution", [FileConflictResolution.SKIP, FileConflictResolution.CREATE_COPY]
+    )
+    def test_publish_without_hard_links(self, tmp_path, monkeypatch, resolution, error):
+        link_calls = _without_hard_links(monkeypatch, error)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        _, written = _run_download_file(
+            download_dir, "frame.txt", _FakeTransferManager(), resolution
+        )
+
+        assert link_calls
+        assert written == download_dir / "frame.txt"
+        assert written.read_bytes() == PAYLOAD
+        assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
+        assert os.stat(written).st_mtime == MANIFEST_MTIME_US / 1_000_000
+
+    def test_create_copy_without_hard_links_publishes_the_next_name(self, tmp_path, monkeypatch):
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        (download_dir / "frame.txt").write_text("old\n")
+
+        _, written = _run_download_file(
+            download_dir, "frame.txt", _FakeTransferManager(), FileConflictResolution.CREATE_COPY
+        )
+
+        assert written == download_dir / "frame (1).txt"
+        assert written.read_bytes() == PAYLOAD
+        assert (download_dir / "frame.txt").read_text() == "old\n"
+        assert sorted(p.name for p in download_dir.iterdir()) == ["frame (1).txt", "frame.txt"]
+
+    def test_create_copy_without_hard_links_moves_on_when_the_name_appears(
+        self, tmp_path, monkeypatch
+    ):
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        def appear(_fileobj):
+            (download_dir / "frame.txt").write_text("appeared\n")
+
+        _, written = _run_download_file(
+            download_dir,
+            "frame.txt",
+            _FakeTransferManager(during_transfer=appear),
+            FileConflictResolution.CREATE_COPY,
+        )
+
+        assert written == download_dir / "frame (1).txt"
+        assert written.read_bytes() == PAYLOAD
+        assert (download_dir / "frame.txt").read_text() == "appeared\n"
+
+    def test_skip_without_hard_links_keeps_a_destination_that_appeared(self, tmp_path, monkeypatch):
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        def appear(_fileobj):
+            (download_dir / "frame.txt").write_text("appeared\n")
+
+        _, written = _run_download_file(
+            download_dir,
+            "frame.txt",
+            _FakeTransferManager(during_transfer=appear),
+            FileConflictResolution.SKIP,
+        )
+
+        assert written is None
+        assert (download_dir / "frame.txt").read_text() == "appeared\n"
+        assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
+
+    def test_symlink_at_the_final_name_is_not_followed_without_hard_links(
+        self, tmp_path, monkeypatch
+    ):
+        """The exclusive create that reserves the name must not follow a planted link."""
+        _without_hard_links(monkeypatch)
+        victim = _make_victim(tmp_path)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        def plant(_fileobj):
+            (download_dir / "frame.txt").symlink_to(victim)
+
+        _, written = _run_download_file(
+            download_dir,
+            "frame.txt",
+            _FakeTransferManager(during_transfer=plant),
+            FileConflictResolution.CREATE_COPY,
+        )
+
+        _assert_victim_untouched(victim)
+        assert (download_dir / "frame.txt").is_symlink()
+        assert written == download_dir / "frame (1).txt"
+        assert written.read_bytes() == PAYLOAD
+
+    def test_failed_rename_removes_the_reservation(self, tmp_path, monkeypatch):
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        def failing_rename(*args, **kwargs):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        monkeypatch.setattr(os, "rename", failing_rename)
+
+        with pytest.raises(OSError):
+            _run_download_file(
+                download_dir, "frame.txt", _FakeTransferManager(), FileConflictResolution.SKIP
+            )
+
+        assert list(download_dir.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "resolution",
+        [
+            FileConflictResolution.SKIP,
+            FileConflictResolution.CREATE_COPY,
+            FileConflictResolution.OVERWRITE,
+        ],
+    )
+    def test_exfat_like_file_system_downloads(self, tmp_path, monkeypatch, resolution):
+        """No hard links and placeholder inodes together, as on exFAT under macOS."""
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        with _placeholder_fstat_inodes():
+            _, written = _run_download_file(
+                download_dir, "frame.txt", _FakeTransferManager(), resolution
+            )
+
+        assert written == download_dir / "frame.txt"
+        assert written.read_bytes() == PAYLOAD
+        assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
+
+    def test_placeholder_inodes_still_refuse_a_swapped_temp_entry(self, tmp_path):
+        """Without stable inodes, a link swapped in for the temp entry is still refused."""
+        victim = _make_victim(tmp_path)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        dest = download_dir / "frame.txt"
+        dest.write_text("old\n")
+
+        def swap_temp_entry(_fileobj):
+            (temp,) = [
+                p for p in download_dir.iterdir() if p.name.startswith(".deadline-download-")
+            ]
+            temp.unlink()
+            temp.symlink_to(victim)
+
+        with _placeholder_fstat_inodes(), pytest.raises(PathOutsideDirectoryError):
+            _run_download_file(
+                download_dir,
+                "frame.txt",
+                _FakeTransferManager(during_transfer=swap_temp_entry),
+                FileConflictResolution.OVERWRITE,
+            )
+
+        _assert_victim_untouched(victim)
+        assert not dest.is_symlink()
+        assert dest.read_text() == "old\n"
+
+    def test_placeholder_inodes_refuse_a_hard_link_swapped_in(self, tmp_path):
+        # The victim has the download's size, so only the link count can refuse it.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        victim = outside / "same-size"
+        victim.write_bytes(b"x" * len(PAYLOAD))
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+
+        def swap_temp_entry(_fileobj):
+            (temp,) = [
+                p for p in download_dir.iterdir() if p.name.startswith(".deadline-download-")
+            ]
+            temp.unlink()
+            os.link(victim, temp)
+
+        with _placeholder_fstat_inodes(), pytest.raises(PathOutsideDirectoryError):
+            _run_download_file(
+                download_dir,
+                "frame.txt",
+                _FakeTransferManager(during_transfer=swap_temp_entry),
+                FileConflictResolution.OVERWRITE,
+            )
+
+        assert victim.read_bytes() == b"x" * len(PAYLOAD)
+        assert not (download_dir / "frame.txt").exists()
+
+    def test_incremental_download_on_an_exfat_like_file_system(self, tmp_path, monkeypatch):
+        _without_hard_links(monkeypatch)
+        dest = tmp_path / "outputs" / "frame.txt"
+        dest.parent.mkdir()
+
+        with _placeholder_fstat_inodes():
+            TestIncrementalDownloadSymlinkSafety()._download(
+                dest, FileConflictResolution.CREATE_COPY
+            )
+
+        assert dest.read_bytes() == PAYLOAD
+        assert [p.name for p in dest.parent.iterdir()] == ["frame.txt"]
