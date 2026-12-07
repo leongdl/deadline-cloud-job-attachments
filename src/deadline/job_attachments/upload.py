@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import random
+import secrets
 from contextlib import contextmanager
 import errno
 import logging
@@ -80,8 +81,67 @@ from ._utils import (
     _is_relative_to,
     _join_s3_paths,
 )
+from .os_file_permission import (
+    _OPEN_DEFAULT_CREATE_MODE,
+    _has_privilege_boundary,
+    _open_directory_no_untrusted_symlinks,
+    _reject_parent_references,
+)
 
 logger = logging.getLogger("deadline.job_attachments.upload")
+
+
+def _replace_file_no_untrusted_symlinks(path: Path, text: str) -> None:
+    """
+    Create or replace the file at ``path`` with ``text``, without following a symbolic
+    link the job user could have planted.
+
+    The parent directory is opened, and created where missing, with the
+    no-untrusted-symlink walk. No job identity is passed, so a root caller follows a
+    link only in a directory that root owns and no group, other or ACL entry can write.
+    The text goes to a new temporary entry created with O_CREAT|O_EXCL|O_NOFOLLOW, which
+    is then renamed over the final name. Rename replaces the directory entry itself, so
+    a link or hard link planted at the final name is replaced and its target is never
+    written. The file is opened in text mode, so its encoding and newlines match
+    ``open(path, "w")``.
+
+    If the job user swaps the temporary entry before the rename, the final name refers
+    to the job's own entry. Nothing is written through it, and only the job user reads
+    this file afterwards.
+    """
+    path_text = os.fspath(path)
+    _reject_parent_references(path_text)
+    parent, name = os.path.split(os.path.abspath(path_text))
+    if name in ("", ".", ".."):
+        raise JobAttachmentsError(f"The manifest path is not a file: {path_text}")
+
+    dir_fd, _ = _open_directory_no_untrusted_symlinks(parent, None, None, create=True)
+    try:
+        temp_name = f".deadline-manifest-{secrets.token_hex(8)}"
+        file_fd = os.open(
+            temp_name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            _OPEN_DEFAULT_CREATE_MODE,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(file_fd, "w") as file:
+                file.write(text)
+            os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                # Unlink removes the entry itself and never follows a link.
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except OSError:
+                # Best effort: the original error is re-raised below.
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 class _FileStatCache:
@@ -400,9 +460,16 @@ class S3AssetUploader:
 
         local_manifest_file = Path(manifest_write_dir, input_manifest_folder_name, manifest_name)
         logger.debug(f"Creating local manifest file: {local_manifest_file}")
-        local_manifest_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(local_manifest_file, "w") as file:
-            file.write(manifest.encode())
+        # The worker agent calls this as root with the job-writable session directory as
+        # manifest_write_dir. A path-based mkdir and open there would follow a symbolic
+        # link the job planted, so across a privilege boundary the file is written
+        # through descriptors instead. A same-user caller keeps the path-based write.
+        if _has_privilege_boundary(None, None):
+            _replace_file_no_untrusted_symlinks(local_manifest_file, manifest.encode())
+        else:
+            local_manifest_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(local_manifest_file, "w") as file:
+                file.write(manifest.encode())
 
         return local_manifest_file
 
