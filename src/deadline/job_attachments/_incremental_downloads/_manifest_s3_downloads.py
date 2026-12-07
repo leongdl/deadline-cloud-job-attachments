@@ -684,7 +684,7 @@ def _download_file(
 
     s3_key = f"{cas_prefix}/{file.hash}.{hash_algorithm.value}"
 
-    if _use_secure_download_writes(os_user, os_group):
+    if _use_secure_download_writes(os_user, os_group):  # pragma: posix-only
         # Re-validate right before the write: the path must be absolute with no ".."
         # component, so it cannot step outside the root it was validated against.
         if not os.path.isabs(file.path) or ".." in Path(file.path).parts:
@@ -757,7 +757,7 @@ def _download_file(
         )
 
 
-def _download_file_to_secure_target(
+def _download_file_to_secure_target(  # pragma: posix-only
     file: BaseManifestPath,
     secure_target: _SecureDownloadTarget,
     s3_bucket: str,

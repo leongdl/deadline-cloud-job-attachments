@@ -472,7 +472,9 @@ def _new_download_temp_name() -> str:
     return f".deadline-download-{secrets.token_hex(8)}"
 
 
-def _has_stable_inode_identity(dir_fd: int, name: str, file_stat: os.stat_result) -> bool:
+def _has_stable_inode_identity(
+    dir_fd: int, name: str, file_stat: os.stat_result
+) -> bool:  # pragma: posix-only
     """
     Whether lstat of ``name`` reports the same inode as fstat of the file just created.
 
@@ -493,7 +495,9 @@ def _has_stable_inode_identity(dir_fd: int, name: str, file_stat: os.stat_result
     return False
 
 
-def _entry_matches_open_file(dir_fd: int, name: str, file_fd: int, inode_identity: bool) -> bool:
+def _entry_matches_open_file(
+    dir_fd: int, name: str, file_fd: int, inode_identity: bool
+) -> bool:  # pragma: posix-only
     """
     Whether the directory entry ``name`` still refers to the file open at ``file_fd``.
 
@@ -518,7 +522,7 @@ def _entry_matches_open_file(dir_fd: int, name: str, file_fd: int, inode_identit
     )
 
 
-class _SecureDownloadTarget:
+class _SecureDownloadTarget:  # pragma: posix-only
     """
     A download destination opened relative to a securely opened parent directory.
 
@@ -764,7 +768,7 @@ class _SecureDownloadTarget:
         )
 
 
-def _entry_exists_at(dir_fd: int, name: str) -> bool:
+def _entry_exists_at(dir_fd: int, name: str) -> bool:  # pragma: posix-only
     """Whether any directory entry (a link included) named ``name`` is below ``dir_fd``."""
     try:
         os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -773,7 +777,7 @@ def _entry_exists_at(dir_fd: int, name: str) -> bool:
     return True
 
 
-def _create_download_file_at(dir_fd: int, name: str) -> int:
+def _create_download_file_at(dir_fd: int, name: str) -> int:  # pragma: posix-only
     """
     Create ``name`` below ``dir_fd`` exclusively, never following a link there. The
     umask applies to the mode, as it does for the path-based download.
@@ -786,7 +790,7 @@ def _create_download_file_at(dir_fd: int, name: str) -> int:
     )
 
 
-def _open_secure_download_target(
+def _open_secure_download_target(  # pragma: posix-only
     local_file_path: Path,
     file_conflict_resolution: Optional[FileConflictResolution],
     collision_lock: Lock,
@@ -1019,7 +1023,7 @@ def download_file(
 
     secure_target: Optional[_SecureDownloadTarget] = None
     download_target: Union[str, BinaryIO]
-    if _use_secure_download_writes(os_user, os_group):
+    if _use_secure_download_writes(os_user, os_group):  # pragma: posix-only
         # The containment check above is path-based. The descriptor-relative open is
         # what prevents a symlink raced into the path from redirecting the write.
         secure_target = _open_secure_download_target(
@@ -1697,7 +1701,7 @@ def _merge_asset_manifests_sorted_asc_by_last_modified(
     return merge_asset_manifests(sorted_manifests)
 
 
-def _write_manifest_to_temp_file(
+def _write_manifest_to_temp_file(  # pragma: posix-only
     manifest: BaseAssetManifest,
     dir: Path,
     os_user: Optional[str] = None,
@@ -1736,7 +1740,7 @@ def _write_manifest_to_temp_file(
 _MAX_MANIFEST_FILE_BYTES = 64 * 1024 * 1024
 
 
-def _read_manifest_file(
+def _read_manifest_file(  # pragma: posix-only
     input_manifest_path: Path,
     os_user: Optional[str] = None,
     os_group: Optional[str] = None,
@@ -1856,7 +1860,7 @@ def handle_existing_vfs(
     return manifest
 
 
-def mount_vfs_from_manifests(
+def mount_vfs_from_manifests(  # pragma: posix-only
     s3_bucket: str,
     manifests_by_root: dict[str, BaseAssetManifest],
     boto3_session: boto3.Session,

@@ -982,6 +982,7 @@ def test_print_log_end_uses_captured_process_output(tmp_path: Path, caplog):
     assert "VFS diagnostics are available through captured process output" in caplog.text
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
 def test_vfs_launched_in_session_folder(
     tmp_path: Path,
 ):
@@ -1041,6 +1042,7 @@ def test_vfs_launched_in_session_folder(
         )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
 def test_vfs_has_expected_logs_folder(
     tmp_path: Path,
 ):
@@ -1769,6 +1771,7 @@ class TestVfsSubprocessTimeouts:
             )
         assert [c.kwargs["timeout"] for c in mock_run.call_args_list] == [5, 1]
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
     def test_kill_all_processes_continues_past_a_timed_out_mount(self, tmp_path: Path):
         session_dir = tmp_path / "session"
         session_dir.mkdir()

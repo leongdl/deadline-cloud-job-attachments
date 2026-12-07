@@ -91,7 +91,7 @@ from .os_file_permission import (
 logger = logging.getLogger("deadline.job_attachments.upload")
 
 
-def _replace_file_no_untrusted_symlinks(path: Path, text: str) -> None:
+def _replace_file_no_untrusted_symlinks(path: Path, text: str) -> None:  # pragma: posix-only
     """
     Create or replace the file at ``path`` with ``text``, without following a symbolic
     link the job user could have planted.
@@ -464,7 +464,7 @@ class S3AssetUploader:
         # manifest_write_dir. A path-based mkdir and open there would follow a symbolic
         # link the job planted, so across a privilege boundary the file is written
         # through descriptors instead. A same-user caller keeps the path-based write.
-        if _has_privilege_boundary(None, None):
+        if _has_privilege_boundary(None, None):  # pragma: posix-only
             _replace_file_no_untrusted_symlinks(local_manifest_file, manifest.encode())
         else:
             local_manifest_file.parent.mkdir(parents=True, exist_ok=True)

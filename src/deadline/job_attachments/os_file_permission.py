@@ -77,7 +77,7 @@ _OPEN_DEFAULT_CREATE_MODE = (
 )
 
 
-def _resolve_untrusted_identity(
+def _resolve_untrusted_identity(  # pragma: posix-only
     os_user: Optional[str], os_group: Optional[str]
 ) -> Tuple[Optional[int], Set[int], bool]:
     """
@@ -121,7 +121,9 @@ def _resolve_untrusted_identity(
     return uid, gids, complete
 
 
-def _should_enforce_untrusted_paths(uid: Optional[int], identity_complete: bool = True) -> bool:
+def _should_enforce_untrusted_paths(
+    uid: Optional[int], identity_complete: bool = True
+) -> bool:  # pragma: posix-only
     """
     Whether the current process has a privilege boundary against the job user.
 
@@ -156,7 +158,7 @@ def _has_privilege_boundary(os_user: Optional[str], os_group: Optional[str]) -> 
     return _should_enforce_untrusted_paths(uid, identity_complete)
 
 
-def _has_posix_acl(fd: int) -> bool:
+def _has_posix_acl(fd: int) -> bool:  # pragma: posix-only
     """Whether ``fd`` has a POSIX access ACL, which can grant write beyond the mode bits."""
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
@@ -168,7 +170,7 @@ def _has_posix_acl(fd: int) -> bool:
         return False
 
 
-def _is_untrusted_writable(
+def _is_untrusted_writable(  # pragma: posix-only
     stat_result: os.stat_result,
     uid: Optional[int],
     gids: Set[int],
@@ -201,7 +203,7 @@ def _is_untrusted_writable(
     return True
 
 
-def _is_root_trusted_directory(fd: int) -> bool:
+def _is_root_trusted_directory(fd: int) -> bool:  # pragma: posix-only
     """
     Whether the directory open at ``fd`` is one only root can change.
 
@@ -218,7 +220,7 @@ def _is_root_trusted_directory(fd: int) -> bool:
     )
 
 
-def _check_symlink_parent_is_trusted(
+def _check_symlink_parent_is_trusted(  # pragma: posix-only
     parent_fd: int,
     uid: Optional[int],
     gids: Set[int],
@@ -252,7 +254,7 @@ def _check_symlink_parent_is_trusted(
         )
 
 
-def _reject_parent_references(path_str: str) -> None:
+def _reject_parent_references(path_str: str) -> None:  # pragma: posix-only
     """
     Refuse a path with a ``..`` component.
 
@@ -272,7 +274,7 @@ def _reject_parent_references(path_str: str) -> None:
 _MAX_SYMLINK_FOLLOWS = 40
 
 
-def _directory_path_for_fd(fd: int, fallback: str) -> str:
+def _directory_path_for_fd(fd: int, fallback: str) -> str:  # pragma: posix-only
     """
     Best-effort canonical path of an open directory descriptor.
 
@@ -292,7 +294,7 @@ def _directory_path_for_fd(fd: int, fallback: str) -> str:
     return os.path.realpath(fallback)
 
 
-def _open_symlink_target_directory(
+def _open_symlink_target_directory(  # pragma: posix-only
     target_path: str,
     uid: Optional[int],
     gids: Set[int],
@@ -358,7 +360,7 @@ def _open_symlink_target_directory(
         raise
 
 
-def _open_dir_component(
+def _open_dir_component(  # pragma: posix-only
     parent_fd: int,
     component: str,
     uid: Optional[int],
@@ -470,7 +472,7 @@ def _open_dir_component(
             return fd, created
 
 
-def _open_directory_no_untrusted_symlinks(
+def _open_directory_no_untrusted_symlinks(  # pragma: posix-only
     path_str: str,
     os_user: Optional[str],
     os_group: Optional[str],
@@ -529,7 +531,7 @@ def _open_directory_no_untrusted_symlinks(
         raise
 
 
-def _set_fs_group_for_posix(
+def _set_fs_group_for_posix(  # pragma: posix-only
     file_paths: List[str],
     local_root: str,
     fs_permission_settings: PosixFileSystemPermissionSettings,
@@ -640,7 +642,7 @@ def _set_fs_permission_for_windows(
         )
 
 
-def _resolve_gid_for_group(os_group: str) -> int:
+def _resolve_gid_for_group(os_group: str) -> int:  # pragma: posix-only
     """Resolve a POSIX group name to its gid. Raises AssetSyncError if it does not exist."""
     if sys.platform == "win32":
         raise EnvironmentError("This function can only be executed on POSIX systems.")
@@ -655,7 +657,7 @@ def _resolve_gid_for_group(os_group: str) -> int:
         ) from e
 
 
-def _change_permission_for_posix_no_follow(
+def _change_permission_for_posix_no_follow(  # pragma: posix-only
     root_fd: int,
     relative_parts: Tuple[str, ...],
     gid: int,
