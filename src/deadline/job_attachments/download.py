@@ -528,9 +528,15 @@ def download_file(
     or as a user other than ``os_user``), the file is created relative to a securely
     opened parent directory and written through that descriptor, so a symbolic link
     raced into the destination path cannot redirect the write. ``os_user``/``os_group``
-    name the job user whose links are untrusted; when they are None and this process
-    runs as root, every symbolic link in the destination's parent path is refused. A
-    process that runs as the job user writes by path, as before.
+    name the job user whose links are untrusted. When they are None and this process
+    runs as root, a link in the destination's parent path is followed only in a
+    directory with owner uid 0 that no group, other or ACL entry can write. A process
+    that runs as the job user writes by path, as before.
+
+    Raises:
+        PathOutsideDirectoryError: on the descriptor-relative branch, if the path has a
+            ``..`` component, passes through a link the job user could have planted, or
+            the temporary download entry was replaced before it was published.
 
     Returns a tuple of (size in bytes, filename) of the downloaded file.
     - The file size of 0 means that this file comes from a manifest version that does not provide file sizes.
@@ -1288,7 +1294,7 @@ def _read_manifest_file(  # pragma: posix-only
     os_group: Optional[str] = None,
 ):
     """
-    Given a manifest path, open the file at that location and decode
+    Given a manifest path, open the file at that location and decode it.
 
     The manifest lives in the job-writable session directory. Its parent is opened with
     the no-untrusted-symlink discipline and the manifest itself is opened relative to
@@ -1351,6 +1357,10 @@ def handle_existing_vfs(
         os_group: the group running the job.
     Returns:
         BaseAssetManifest: A single manifest containing the merged paths or the original manifest
+    Raises:
+        VFSFailedToMountError: if a VFS is mounted at mount_point but its input manifest
+            cannot be found, or it cannot be shut down. Mounting again would stack a
+            second VFS over it.
     """
     if not VFSProcessManager.is_mount(mount_point, timeout_result=True):
         return manifest

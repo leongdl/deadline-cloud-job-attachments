@@ -5,7 +5,7 @@ Security tests for the POSIX permission pass in os_file_permission.
 After an attachment sync, the worker agent runs this pass as root over the downloaded
 asset tree. A job user who can write inside that tree (its intended state) must not be
 able to make the pass follow a symbolic link and change ownership/permissions on a path
-OUTSIDE the asset root. See P580777783.
+OUTSIDE the asset root.
 
 The defect is a time-of-check/time-of-use race: stage 1 validates each file against
 the real tree (``_is_relative_to`` resolves symlinks), then the job user swaps a
@@ -87,7 +87,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         )
 
     def _simulate_root_agent(self, monkeypatch):
-        """Model the SMF worker's root agent with a distinct, unprivileged job user."""
+        """Model a root worker agent with a distinct, unprivileged job user."""
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         # A root test process would otherwise look like the job user (uid 0) and skip
         # enforcement. Force the boundary so the tests exercise it as non-root callers do.
@@ -163,7 +163,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
     def _make_victim(self, tmp_path, name="victim"):
         victim = tmp_path / name
         victim.mkdir()
-        victim_child = victim / "ld.so.preload"
+        victim_child = victim / "root-only.txt"
         victim_child.write_text("# root only\n")
         os.chmod(victim_child, 0o600)
         os.chmod(victim, 0o700)

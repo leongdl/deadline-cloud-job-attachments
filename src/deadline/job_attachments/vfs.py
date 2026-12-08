@@ -458,8 +458,12 @@ class VFSProcessManager(object):
 
         :param session_dir: tmp directory for session
         :param mount_point: local directory associated with the desired manifest
+        :param os_user: the job user whose symbolic links are untrusted.
+        :param os_group: the job user's group.
 
-        :returns: Path to the manifest file for mount if there is one
+        :returns: Path to the manifest file for mount if there is one. The pid file is
+            job-writable, so only a regular file directly in the session's VFS manifest
+            directory is returned.
         """
         try:
             session_fd = cls._open_session_dir(session_dir, os_user, os_group)
@@ -800,6 +804,10 @@ class VFSProcessManager(object):
     def set_manifest_owner(self) -> None:
         """
         Set the manifest path to be owned by _os_user
+        :raises LookupError: if the group does not exist.
+        :raises PathOutsideDirectoryError: if the manifest or its directory is reached
+            through a link the job user could have planted, or the manifest is not a
+            regular file with one link.
         """
         log.info(
             f"Attempting to set group ownership on {self._manifest_path} for {self._os_user} to {self._os_group}"
@@ -835,6 +843,10 @@ class VFSProcessManager(object):
         """
         Start our VFS process
         :return: VFS process id
+        :raises VFSFailedToMountError: if a file system is already mounted at the mount
+            point, or the VFS does not mount.
+        :raises PathOutsideDirectoryError: if the session's pid file is a link, a special
+            file, a hard-linked file or too large. The new mount is shut down first.
         """
         self._run_path = session_dir
         log.info(f"Using run_path {self._run_path}")

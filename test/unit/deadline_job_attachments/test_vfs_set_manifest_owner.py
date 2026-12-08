@@ -2,9 +2,9 @@
 """
 Security tests for VFSProcessManager.set_manifest_owner and create_mount_point.
 
-These are the same class of defect as the job-attachments permission pass
-(P580777783): privileged file operations must not follow symbolic links that the
-job user can plant in the job-writable session directory.
+These cover the same class of defect as the permission pass: privileged file
+operations must not follow symbolic links that the job user can plant in the
+job-writable session directory.
 """
 
 import os

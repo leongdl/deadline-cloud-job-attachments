@@ -163,7 +163,8 @@ def _set_fs_permission_for_windows(
 
         # Prefixed rather than trusting the caller to have done it: the paths from
         # _download_files_parallel arrive prefixed, but _set_fs_group is also called with
-        # plain paths (download.py:1215,1223,1228). The helper is idempotent, so this is a
+        # plain paths (see the callers of _set_fs_group in download.py). The helper is
+        # idempotent, so this is a
         # no-op for the already-prefixed ones. The unprefixed string is kept for the
         # containment check and error message above, which are string comparisons.
         _change_permission_for_windows(

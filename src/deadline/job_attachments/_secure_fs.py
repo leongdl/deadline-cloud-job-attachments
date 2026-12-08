@@ -59,7 +59,8 @@ def _resolve_untrusted_identity(
     uid: Optional[int] = None
     gids: Set[int] = set()
     if sys.platform == "win32":
-        # Windows has no POSIX identity; report it incomplete so callers fail closed.
+        # Callers return before this on Windows. The early return lets mypy check the
+        # POSIX calls below.
         return uid, gids, False
     complete = True
 
@@ -95,10 +96,13 @@ def _should_enforce_untrusted_paths(uid: Optional[int], identity_complete: bool 
 
     When the agent and the job run as the same user there is no privilege boundary to
     protect, and preserving the user's own symlink layout matters more than rejecting
-    it. A root agent with a distinct job user (the SMF case) must enforce the check.
+    it. A root agent with a distinct job user (a worker on a service-managed fleet)
+    must enforce the check.
     An identity that could not be resolved is treated as a boundary: the caller cannot
     prove that a directory is outside the job user's control.
     """
+    # Nothing calls this on Windows (_has_privilege_boundary returns False there first);
+    # the platform check lets mypy check os.geteuid below.
     if not identity_complete or sys.platform == "win32":
         return True
     euid = os.geteuid()
@@ -348,9 +352,9 @@ def _open_dir_component(
     gids: Set[int],
     enforce_untrusted_paths: bool,
     create: bool,
-    parent_path: str = "/",
-    identity_complete: bool = True,
-    symlink_depth: int = 0,
+    parent_path: str,
+    identity_complete: bool,
+    symlink_depth: int,
 ) -> Tuple[int, bool]:
     """
     Open one directory component below ``parent_fd`` without following an
@@ -363,49 +367,15 @@ def _open_dir_component(
     session directory and trusted links whose target the job can replace.
     """
     created = False
-    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    # O_DIRECTORY turns a non-directory into ENOTDIR, and O_NOFOLLOW turns a link into
+    # ELOOP. Both exist on every POSIX platform the worker runs on; getattr only lets
+    # the module import on Windows.
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
     no_follow = getattr(os, "O_NOFOLLOW", 0)
-    directory_flag = getattr(os, "O_DIRECTORY", 0)
-    open_flags |= directory_flag
-
-    if not no_follow:
-        # No O_NOFOLLOW on this platform: inspect the final component first. This is
-        # best-effort; supported worker platforms provide O_NOFOLLOW.
-        try:
-            lst = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
-        except OSError:
-            lst = None
-        if lst is not None and stat.S_ISLNK(lst.st_mode):
-            if enforce_untrusted_paths:
-                _check_symlink_parent_is_trusted(
-                    parent_fd,
-                    uid,
-                    gids,
-                    identity_complete,
-                    lst,
-                    f"symbolic link '{component}'",
-                )
-            target = os.readlink(component, dir_fd=parent_fd)
-            if not os.path.isabs(target):
-                target = os.path.join(_directory_path_for_fd(parent_fd, parent_path), target)
-            return (
-                _open_symlink_target_directory(
-                    target,
-                    uid,
-                    gids,
-                    enforce_untrusted_paths,
-                    identity_complete,
-                    symlink_depth,
-                ),
-                created,
-            )
 
     while True:
         try:
             fd = os.open(component, open_flags | no_follow, dir_fd=parent_fd)
-            if not directory_flag and not stat.S_ISDIR(os.fstat(fd).st_mode):
-                os.close(fd)
-                raise NotADirectoryError(component)
             return fd, created
         except OSError as e:
             if create and e.errno == errno.ENOENT:
@@ -465,9 +435,9 @@ def _open_directory_no_untrusted_symlinks(
     Every component is opened relative to the previous directory descriptor with
     O_NOFOLLOW. A symlink is followed only if its containing directory is not
     writable by the job user/group, and its target is validated by the same rule.
-    This anchors the permission pass at the directory itself rather than at a path an
-    attacker can redirect. A root agent given no job identity follows a link only in
-    a directory that root owns and that no group, other, or ACL entry can write.
+    This anchors the permission pass at the directory itself rather than at a path the
+    job user can redirect. A root agent given no job identity follows a link only in
+    a directory with owner uid 0 that no group, other, or ACL entry can write.
 
     A path with a ``..`` component is refused with PathOutsideDirectoryError: the
     walk would collapse it textually, while the kernel applies it after following a
@@ -499,6 +469,7 @@ def _open_directory_no_untrusted_symlinks(
                 create,
                 parent_path=current_path,
                 identity_complete=identity_complete,
+                symlink_depth=0,
             )
             previous_fd = current_fd
             current_fd = next_fd
@@ -544,9 +515,9 @@ def _change_permission_for_posix_no_follow(
     descriptor (an ``openat`` walk), and the ownership/permission change is applied to the
     resulting descriptor with ``fchown``/``fchmod``. Because O_NOFOLLOW guards the component
     being opened, doing it per component guarantees no symlink anywhere in the chain below
-    the trusted root is followed, even under a concurrent swap. This closes the TOCTOU race
-    in the permission pass (P580777783) and mirrors the O_NOFOLLOW discipline already used by
-    ``upload._open_non_symlink_file_binary``.
+    the trusted root is followed, even under a concurrent swap. This closes the race between
+    the containment check and the permission change, and mirrors the O_NOFOLLOW discipline
+    already used by ``upload._open_non_symlink_file_binary``.
 
     Only the current component's descriptor is retained; each parent is closed after its
     child is opened. The caller-owned ``root_fd`` is never closed.
@@ -585,7 +556,7 @@ def _change_permission_for_posix_no_follow(
                 # ELOOP: the component is a symlink and O_NOFOLLOW refused it.
                 # ENOTDIR: an intermediate component is not a directory (e.g. a symlink to
                 # a file, or a file swapped in).
-                # ENXIO: the path is a socket or another non-regular file.
+                # ENXIO: the path is a socket, or a device without a driver.
                 if e.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "ENXIO", -1)):
                     raise PathOutsideDirectoryError(
                         "Refusing to change permissions through a symbolic link or "
@@ -1121,8 +1092,9 @@ def _open_secure_download_target(
     ``commit`` publishes; see ``_SecureDownloadTarget``.
 
     ``os_user``/``os_group`` identify the job user. When they are None and this process
-    runs as root, every symbolic link in the parent path is refused, because nothing
-    proves the job user cannot replace it. A same-user caller keeps its own link layout.
+    runs as root, a link in the parent path is followed only in a directory with owner
+    uid 0 that no group, other or ACL entry can write, because nothing else proves the
+    job user cannot replace it. A same-user caller keeps its own link layout.
     """
     # abspath collapses ".." textually while the kernel applies it after following a
     # link, so a path with ".." could pass a link-resolving containment check and
@@ -1131,13 +1103,11 @@ def _open_secure_download_target(
     _reject_parent_references(path_text)
     absolute_path = os.path.abspath(path_text)
     parent, name = os.path.split(absolute_path)
-    if name in ("", ".", ".."):
+    if not name:
         raise PathOutsideDirectoryError(f"The download path is not a file: {local_file_path}")
 
     try:
         dir_fd, _ = _open_directory_no_untrusted_symlinks(parent, os_user, os_group, create=True)
-    except PathOutsideDirectoryError:
-        raise
     except OSError as e:
         raise OSError(
             f"Failed to create download directory '{parent}': {e}. "

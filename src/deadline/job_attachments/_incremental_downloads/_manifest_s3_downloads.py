@@ -651,8 +651,6 @@ def _download_file(
     boto3_session_for_s3: boto3.Session,
     progress_tracker: ProgressTracker,
     file_conflict_resolution: FileConflictResolution,
-    os_user: Optional[str] = None,
-    os_group: Optional[str] = None,
 ) -> None:
     """
     Downloads a file from the S3 bucket to the local directory.
@@ -661,9 +659,9 @@ def _download_file(
     ``download._use_secure_download_writes``), the destination is created relative to
     a securely opened parent directory and written through that descriptor, so a
     symbolic link raced into the path cannot redirect the write or the timestamp
-    update. This module has no job identity, so ``os_user``/``os_group`` default to
-    None: a root caller then refuses every symbolic link in the parent path, and a
-    non-root caller writes by path as before.
+    update. This module has no job identity. As root, a link in the parent path is
+    then followed only in a directory with owner uid 0 that no group, other or ACL
+    entry can write. A non-root caller writes by path as before.
 
     Args:
         file: A BaseManifestPath whose path is a local absolute path.
@@ -676,27 +674,21 @@ def _download_file(
         boto3_session_for_s3: The boto3.Session to use for accessing S3.
         progress_tracker: Object to update with download progress status.
         file_conflict_resolution: The strategy to use for file conflict resolution.
-        os_user: The job user whose symbolic links are untrusted, if known.
-        os_group: The job group, if known.
     """
     local_file_path = _get_long_path_compatible_path(file.path)
 
     s3_key = f"{cas_prefix}/{file.hash}.{hash_algorithm.value}"
 
-    if _use_secure_download_writes(os_user, os_group):  # pragma: posix-only
-        # Re-validate right before the write: the path must be absolute with no ".."
-        # component, so it cannot step outside the root it was validated against.
-        if not os.path.isabs(file.path) or ".." in Path(file.path).parts:
-            raise PathOutsideDirectoryError(
-                f"The download path is not an absolute path without '..': {file.path}"
-            )
+    if _use_secure_download_writes(None, None):  # pragma: posix-only
+        # Re-validate right before the write: the path must be absolute, and
+        # _open_secure_download_target refuses a ".." component.
+        if not os.path.isabs(file.path):
+            raise PathOutsideDirectoryError(f"The download path is not absolute: {file.path}")
         secure_target = _open_secure_download_target(
             local_file_path,
             file_conflict_resolution,
             collision_lock,
             collision_file_dict,
-            os_user,
-            os_group,
         )
         if secure_target is None:
             return

@@ -93,7 +93,7 @@ class _FakeTransferManager:
 def _make_victim(tmp_path: Path) -> Path:
     outside = tmp_path / "outside"
     outside.mkdir()
-    victim = outside / "ld.so.preload"
+    victim = outside / "root-only.txt"
     victim.write_text(VICTIM_TEXT)
     os.utime(victim, (VICTIM_MTIME, VICTIM_MTIME))
     return victim
@@ -495,7 +495,7 @@ def test_mount_vfs_rejects_a_merged_manifest_with_an_escaping_path(
     """The previous manifest is job-writable; the merged result must be re-validated."""
     manifest = decode_manifest(json.dumps(test_manifest_one))
     escaping = decode_manifest(json.dumps(test_manifest_one))
-    escaping.paths[0].path = "../../etc/cron.d/evil"
+    escaping.paths[0].path = "../../outside/escaped.txt"
     settings = PosixFileSystemPermissionSettings("test-user", "test-group", 0o31, 0o66)
     mount_point = str(tmp_path / "mnt")
 
