@@ -304,12 +304,21 @@ class VFSProcessManager(object):
                     # Best effort: the warning above already reports the refusal.
                     pass
                 return
-            # The total wait across all mounts is bounded, so a pid file full of
-            # entries cannot keep the agent waiting for each one in turn.
+            # The total time across all mounts is bounded, so a pid file full of entries
+            # cannot keep the agent waiting for each one in turn. Once the budget is
+            # spent, the remaining mounts are left for the session cleanup to remove.
             wait_deadline = time.monotonic() + _MAX_TOTAL_SHUTDOWN_WAIT_SECONDS
-            for entry in cls._session_pid_entries(lines, session_dir):
+            entries = cls._session_pid_entries(lines, session_dir)
+            for index, entry in enumerate(entries):
                 mount_point = entry[0]
-                remaining_wait = max(0, int(wait_deadline - time.monotonic()))
+                remaining_wait = int(wait_deadline - time.monotonic())
+                if remaining_wait <= 0:
+                    log.warning(
+                        f"Stopped shutting down VFS mounts after "
+                        f"{_MAX_TOTAL_SHUTDOWN_WAIT_SECONDS} seconds; "
+                        f"{len(entries) - index} mounts were not shut down."
+                    )
+                    break
                 try:
                     cls.shutdown_libfuse_mount(
                         mount_point, os_user, session_dir, mount_wait_seconds=remaining_wait

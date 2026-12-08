@@ -172,18 +172,61 @@ class TestRootWriteDoesNotFollowLinks:
         assert list((session_dir / "manifests").iterdir()) == []
 
 
-class TestSameUserWrite:
-    def test_same_user_keeps_its_own_symlinked_directory(self, tmp_path, manifest, monkeypatch):
-        """Without a privilege boundary the caller's own link layout is followed."""
+class TestNonRootAgentWrite:
+    """
+    On a customer-managed fleet the agent runs as its own user and jobs run as another
+    user. No job identity reaches this write, so the entries below the write directory
+    must never be followed as links, whoever the caller is.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _non_root(self, monkeypatch):
         monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    def test_symlinked_manifests_directory_is_refused(self, tmp_path, manifest):
         session_dir = _session(tmp_path)
-        real = tmp_path / "real-manifests"
+        agent_dir = tmp_path / "agent-owned"
+        agent_dir.mkdir()
+        (session_dir / "manifests").symlink_to(agent_dir, target_is_directory=True)
+
+        with pytest.raises(PathOutsideDirectoryError):
+            _write(session_dir, manifest)
+
+        assert list(agent_dir.iterdir()) == []
+
+    def test_symlink_at_the_manifest_name_is_replaced_not_followed(self, tmp_path, manifest):
+        session_dir = _session(tmp_path)
+        victim = _victim(tmp_path)
+        (session_dir / "manifests").mkdir()
+        (session_dir / "manifests" / MANIFEST_NAME).symlink_to(victim)
+
+        written = _write(session_dir, manifest)
+
+        assert victim.read_text() == VICTIM_TEXT
+        assert not written.is_symlink()
+        assert decode_manifest(written.read_text()) == manifest
+
+    def test_a_link_above_the_write_directory_is_still_followed(self, tmp_path, manifest):
+        """The caller's own layout above the write directory keeps working."""
+        real = tmp_path / "real"
         real.mkdir()
-        (session_dir / "manifests").symlink_to(real, target_is_directory=True)
+        (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+        session_dir = tmp_path / "linked" / "session"
 
         _write(session_dir, manifest)
 
-        assert decode_manifest((real / MANIFEST_NAME).read_text()) == manifest
+        assert decode_manifest((real / "session" / "manifests" / MANIFEST_NAME).read_text()) == (
+            manifest
+        )
+
+    def test_a_dot_dot_in_the_write_directory_still_works(self, tmp_path, manifest):
+        (tmp_path / "a").mkdir()
+
+        written = _write(tmp_path / "a" / ".." / "session", manifest)
+
+        written_text = (tmp_path / "session" / "manifests" / MANIFEST_NAME).read_text()
+        assert decode_manifest(written_text) == manifest
+        assert written == tmp_path / "a" / ".." / "session" / "manifests" / MANIFEST_NAME
 
 
 def test_check_and_write_local_manifests_does_not_follow_a_planted_link(

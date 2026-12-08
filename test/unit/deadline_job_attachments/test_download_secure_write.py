@@ -282,6 +282,43 @@ class TestDownloadFileSymlinkSafety:
         assert transfer.calls == []
         _assert_victim_untouched(victim)
 
+    @pytest.mark.parametrize("replace_with_own_file", [False, True])
+    def test_temp_entry_moved_right_after_creation_is_refused(
+        self, tmp_path, monkeypatch, replace_with_own_file
+    ):
+        """
+        The job moves the new temporary entry away before it is checked, or replaces it
+        with a file of its own. Neither may switch the download to the weaker match by
+        type and size and get the job's file published.
+        """
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        real_open = os.open
+
+        def open_hook(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if (
+                isinstance(path, str)
+                and path.startswith(".deadline-download-")
+                and kwargs.get("dir_fd") is not None
+            ):
+                (download_dir / path).rename(download_dir / "moved-away")
+                if replace_with_own_file:
+                    (download_dir / path).write_bytes(b"")
+                    # Make the entry the job's: a different owner than this process.
+                    monkeypatch.setattr(os, "stat", _stat_with_other_owner(path))
+            return fd
+
+        monkeypatch.setattr(os, "open", open_hook)
+        transfer = _FakeTransferManager()
+        with _placeholder_fstat_inodes(), pytest.raises(PathOutsideDirectoryError):
+            _run_download_file(
+                download_dir, "frame.txt", transfer, FileConflictResolution.OVERWRITE
+            )
+
+        assert transfer.calls == []
+        assert not (download_dir / "frame.txt").exists()
+
     def test_swap_after_transfer_does_not_redirect_the_timestamp_update(self, tmp_path):
         victim = _make_victim(tmp_path)
         download_dir = tmp_path / "assets"
@@ -1201,6 +1238,21 @@ class TestSecureWriteGate:
         assert dest.read_bytes() == PAYLOAD
 
 
+def _stat_with_other_owner(name: str) -> Callable[..., os.stat_result]:
+    """An os.stat that reports ``name`` as owned by another user, as a job's file is."""
+    real_stat = os.stat
+
+    def stat_hook(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        if path == name:
+            fields = list(result[:10])
+            fields[4] = result.st_uid + 1
+            return os.stat_result(fields)
+        return result
+
+    return stat_hook
+
+
 def _without_hard_links(monkeypatch, error: int = errno.ENOTSUP) -> List[int]:
     """Make os.link fail the way exFAT (ENOTSUP) or FAT32 on Linux (EPERM) does."""
     calls: List[int] = []
@@ -1335,6 +1387,32 @@ class TestFileSystemsWithoutHardLinksOrStableInodes:
         assert (download_dir / "frame.txt").is_symlink()
         assert written == download_dir / "frame (1).txt"
         assert written.read_bytes() == PAYLOAD
+
+    def test_failed_rename_keeps_an_entry_that_replaced_the_reservation(
+        self, tmp_path, monkeypatch
+    ):
+        """After a failed rename, only this download's own reservation is removed."""
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        real_rename = os.rename
+
+        def swap_then_fail(src, dst, *args, **kwargs):
+            if dst == "frame.txt":
+                # The job replaces the empty reservation with an empty file of its own.
+                (download_dir / "frame.txt").unlink()
+                (download_dir / "frame.txt").write_bytes(b"")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_rename(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "rename", swap_then_fail)
+
+        with pytest.raises(OSError):
+            _run_download_file(
+                download_dir, "frame.txt", _FakeTransferManager(), FileConflictResolution.SKIP
+            )
+
+        assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
 
     def test_failed_rename_removes_the_reservation(self, tmp_path, monkeypatch):
         _without_hard_links(monkeypatch)

@@ -424,6 +424,33 @@ class TestSetFsGroupForPosixSymlinkSafety:
 
         assert stat.S_IMODE(os.lstat(victim_child).st_mode) == 0o600
 
+    def test_dot_dot_in_a_link_target_applies_to_the_directory_reached(
+        self, trusted_temp_dir, monkeypatch
+    ):
+        """
+        For ``link -> l2/../b`` where ``l2`` is itself a link, the kernel opens the
+        ``b`` next to ``l2``'s target. A textual collapse would open the ``b`` next to
+        ``link`` instead.
+        """
+        self._simulate_root_agent(monkeypatch)
+        self._simulate_job_identity(monkeypatch)
+        (trusted_temp_dir / "x" / "y").mkdir(parents=True)
+        (trusted_temp_dir / "x" / "b").mkdir()
+        (trusted_temp_dir / "a" / "b").mkdir(parents=True)
+        (trusted_temp_dir / "a" / "l2").symlink_to(
+            trusted_temp_dir / "x" / "y", target_is_directory=True
+        )
+        link = trusted_temp_dir / "a" / "link"
+        link.symlink_to("l2/../b", target_is_directory=True)
+        expected = trusted_temp_dir / "x" / "b"
+        assert os.path.realpath(link) == str(expected)
+
+        fd, _ = _open_directory_no_untrusted_symlinks(str(link), "ignored", None)
+        try:
+            assert os.fstat(fd).st_ino == os.stat(expected).st_ino
+        finally:
+            os.close(fd)
+
     def test_trusted_symlink_with_trusted_target_is_followed(self, trusted_temp_dir, monkeypatch):
         """Preserve legitimate OS links such as /tmp -> /private/tmp."""
         self._simulate_root_agent(monkeypatch)

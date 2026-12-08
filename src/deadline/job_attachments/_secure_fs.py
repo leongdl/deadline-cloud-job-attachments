@@ -7,6 +7,10 @@ job user, for example as root in a session directory the job user can write. A p
 job user can change must not redirect those operations, so the functions here open each
 path component relative to the previous directory descriptor with O_NOFOLLOW and act on
 the descriptors they opened. Everything in this module is POSIX-only.
+
+Known limit: opening a directory on a FUSE mount whose server has stopped blocks. A job
+user who can mount FUSE file systems with ``allow_other`` in the session directory can
+therefore stall these operations, as it could stall the path-based ones before them.
 """
 
 import errno
@@ -20,7 +24,7 @@ from threading import Lock
 from typing import BinaryIO, Callable, DefaultDict, Optional, Set, Tuple
 
 from ._utils import _get_long_path_compatible_path
-from .exceptions import AssetSyncError, JobAttachmentsError, PathOutsideDirectoryError
+from .exceptions import AssetSyncError, PathOutsideDirectoryError
 from .models import FileConflictResolution
 
 _download_logger = logging.getLogger("deadline.job_attachments.download")
@@ -121,7 +125,12 @@ def _has_privilege_boundary(os_user: Optional[str], os_group: Optional[str]) -> 
 
 
 def _has_posix_acl(fd: int) -> bool:
-    """Whether ``fd`` has a POSIX access ACL, which can grant write beyond the mode bits."""
+    """
+    Whether ``fd`` has a POSIX access ACL, which can grant write beyond the mode bits.
+
+    Only Linux POSIX ACLs are detected. Python on macOS has no ``os.getxattr``, so a macOS
+    extended ACL is not seen, and NFSv4 ACLs on Linux are not checked either.
+    """
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
         return False
@@ -277,15 +286,25 @@ def _open_symlink_target_directory(
             "Refusing to follow a symbolic link with too many nested links."
         )
 
-    absolute_path = os.path.abspath(target_path)
-    path_parts = Path(absolute_path).parts
+    if not os.path.isabs(target_path):
+        raise PathOutsideDirectoryError(f"A symbolic link target is not absolute: {target_path}")
+    # Path.parts keeps ".." components. The kernel applies ".." to the directory a link
+    # led to, not to the link's own path, so it is followed below from the directory
+    # actually reached rather than collapsed textually.
+    path_parts = Path(target_path).parts
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     current_path = path_parts[0]
-    current_fd = os.open(
-        current_path,
-        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
-    )
+    current_fd = os.open(current_path, directory_flags)
     try:
         for component in path_parts[1:]:
+            if component == os.pardir:
+                # ".." names the real parent and cannot be replaced, so there is no
+                # entry to check. The components after it are checked in that parent.
+                parent_path = os.path.dirname(_directory_path_for_fd(current_fd, current_path))
+                parent_fd = os.open(os.pardir, directory_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd, current_path = parent_fd, parent_path
+                continue
             if enforce_untrusted_paths:
                 try:
                     component_stat: Optional[os.stat_result] = os.stat(
@@ -613,43 +632,68 @@ def _change_permission_for_posix_no_follow(
             os.close(current_fd)
 
 
-def _replace_file_no_untrusted_symlinks(path: Path, text: str) -> None:
+def _open_child_directory_no_follow(dir_fd: int, name: str, create: bool) -> int:
     """
-    Create or replace the file at ``path`` with ``text``, without following a symbolic
-    link the job user could have planted.
-
-    The parent directory is opened, and created where missing, with the
-    no-untrusted-symlink walk. No job identity is passed, so a root caller follows a
-    link only in a directory that root owns and no group, other or ACL entry can write.
-    The text goes to a new temporary entry created with O_CREAT|O_EXCL|O_NOFOLLOW, which
-    is then renamed over the final name. Rename replaces the directory entry itself, so
-    a link or hard link planted at the final name is replaced and its target is never
-    written. The file is opened in text mode, so its encoding and newlines match
-    ``open(path, "w")``.
-
-    If the job user swaps the temporary entry before the rename, the final name refers
-    to the job's own entry. Nothing is written through it, and only the job user reads
-    this file afterwards.
+    Open the directory ``name`` below ``dir_fd`` and return its descriptor, creating it
+    when ``create`` is set and it is missing. A symbolic link or any other non-directory
+    at the name is refused with PathOutsideDirectoryError, whoever owns the directory.
     """
-    path_text = os.fspath(path)
-    _reject_parent_references(path_text)
-    parent, name = os.path.split(os.path.abspath(path_text))
-    if name in ("", ".", ".."):
-        raise JobAttachmentsError(f"The manifest path is not a file: {path_text}")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NO_FOLLOW_OPEN_FLAGS
+    while True:
+        try:
+            return os.open(name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(name, dir_fd=dir_fd)
+            except FileExistsError:
+                # Created by someone else since the open; open it again.
+                pass
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PathOutsideDirectoryError(
+                    f"Refusing to use '{name}': it is a symbolic link or not a directory."
+                ) from e
+            raise
 
-    dir_fd, _ = _open_directory_no_untrusted_symlinks(parent, None, None, create=True)
+
+def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, text: str) -> Path:
+    """
+    Create or replace ``<base_dir>/<subdirectory>/<name>`` with ``text`` and return its
+    path. Neither ``subdirectory`` nor ``name`` is ever followed as a symbolic link.
+
+    The worker agent writes local input manifests this way into the session directory,
+    which the job user can write. It may run as root or as an agent user other than the
+    job user, and it passes no job identity, so the entries below ``base_dir`` are never
+    trusted:
+
+    - ``base_dir`` is opened, and created where missing, with the no-untrusted-symlink
+      walk. As root, a link on that path is followed only in a directory with owner
+      uid 0 that no group, other or ACL entry can write. A non-root caller follows its
+      own links there.
+    - ``subdirectory`` is opened with O_NOFOLLOW, and created where missing. A link at
+      that name is refused.
+    - The text goes to a new temporary entry created with O_EXCL and O_NOFOLLOW, in text
+      mode with the mode ``open()`` uses, and the entry is renamed over ``name``. Rename
+      replaces the directory entry, so a symbolic link or hard link at ``name`` is
+      replaced and its target is not written.
+
+    If the job user swaps the temporary entry before the rename, ``name`` refers to an
+    entry the job user created, which it could already have put there itself.
+    """
+    if not _has_privilege_boundary(None, None):
+        # Without a privilege boundary the textual collapse of ".." is harmless, and it
+        # keeps a caller-configured directory with ".." working as it did.
+        base_dir = os.path.abspath(base_dir)
+    base_fd, _ = _open_directory_no_untrusted_symlinks(base_dir, None, None, create=True)
     try:
-        temp_name = f".deadline-manifest-{secrets.token_hex(8)}"
-        file_fd = os.open(
-            temp_name,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            _OPEN_DEFAULT_CREATE_MODE,
-            dir_fd=dir_fd,
-        )
+        dir_fd = _open_child_directory_no_follow(base_fd, subdirectory, create=True)
+    finally:
+        os.close(base_fd)
+    try:
+        temp_name = _new_random_name(".deadline-manifest-")
+        file_fd = _create_file_exclusive_at(dir_fd, temp_name)
         try:
             with os.fdopen(file_fd, "w") as file:
                 file.write(text)
@@ -664,6 +708,7 @@ def _replace_file_no_untrusted_symlinks(path: Path, text: str) -> None:
             raise
     finally:
         os.close(dir_fd)
+    return Path(base_dir, subdirectory, name)
 
 
 _DOWNLOAD_FILE_OPEN_FLAGS = (
@@ -716,44 +761,60 @@ def _has_stable_inode_identity(dir_fd: int, name: str, file_stat: os.stat_result
 
     Some file systems (exFAT on macOS) report a placeholder inode number from fstat and
     the real one from lstat, so the two never match. On those, a created entry is
-    matched by its type, link count and size instead; see ``_entry_matches_open_file``.
+    matched by its type, link count, size and owner instead; see ``_stat_matches``.
+
+    Raises PathOutsideDirectoryError when the entry is gone, or is not the empty regular
+    file with one link and this process's owner that was just created: something
+    replaced it, and matching by type and size would then accept the replacement.
     """
     try:
         entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
-        return False
+    except OSError as e:
+        raise PathOutsideDirectoryError(
+            f"The new entry {name} was moved or removed before it could be checked."
+        ) from e
     if (entry_stat.st_dev, entry_stat.st_ino) == (file_stat.st_dev, file_stat.st_ino):
         return True
+    if not _stat_matches(entry_stat, file_stat, inode_identity=False):
+        raise PathOutsideDirectoryError(f"The new entry {name} was replaced before it was used.")
     _download_logger.debug(
         f"lstat and fstat report different inodes for {name}; matching the download by "
-        "type, link count and size because this file system has no stable inode numbers."
+        "type, link count, size and owner because this file system has no stable inode "
+        "numbers."
     )
     return False
 
 
-def _entry_matches_open_file(dir_fd: int, name: str, file_fd: int, inode_identity: bool) -> bool:
+def _stat_matches(
+    entry_stat: os.stat_result, file_stat: os.stat_result, inode_identity: bool
+) -> bool:
     """
-    Whether the directory entry ``name`` still refers to the file open at ``file_fd``.
+    Whether a directory entry's lstat describes the file whose fstat is ``file_stat``.
 
     With ``inode_identity`` the device and inode numbers must match. Without it the
-    entry must be a regular file with one link and the size of the open file. That
-    weaker test still refuses a symbolic link, a hard link to another file and a
-    special file, so publishing the entry cannot redirect a write. A job user who
-    replaces the temporary entry with a regular file of the same size gets that file
-    published, which gives it nothing it could not write under the final name anyway.
+    entry must be a regular file with one link, the same size and the same owner. That
+    weaker test still refuses a symbolic link, a hard link to another file, a special
+    file and a file the job user created, so publishing the entry cannot redirect a
+    write.
     """
-    try:
-        entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        file_stat = os.fstat(file_fd)
-    except OSError:
-        return False
     if inode_identity:
         return (entry_stat.st_dev, entry_stat.st_ino) == (file_stat.st_dev, file_stat.st_ino)
     return (
         stat.S_ISREG(entry_stat.st_mode)
         and entry_stat.st_nlink == 1
         and entry_stat.st_size == file_stat.st_size
+        and entry_stat.st_uid == file_stat.st_uid
     )
+
+
+def _entry_matches_open_file(dir_fd: int, name: str, file_fd: int, inode_identity: bool) -> bool:
+    """Whether the directory entry ``name`` still refers to the file open at ``file_fd``."""
+    try:
+        entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        file_stat = os.fstat(file_fd)
+    except OSError:
+        return False
+    return _stat_matches(entry_stat, file_stat, inode_identity)
 
 
 class _SecureDownloadTarget:
@@ -800,6 +861,7 @@ class _SecureDownloadTarget:
         self._next_copy_name = next_copy_name
         self._hard_links_supported = True
         self._inode_identity = True
+        self._reservation_stat: Optional[os.stat_result] = None
         self.path = path
         self._closed = False
         try:
@@ -909,17 +971,11 @@ class _SecureDownloadTarget:
                 follow_symlinks=False,
             )
             return
-        reservation_fd = os.open(
-            self._final_name,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-            dir_fd=self._dir_fd,
-        )
-        os.close(reservation_fd)
+        reservation_fd = _create_file_exclusive_at(self._dir_fd, self._final_name, 0o600)
+        try:
+            self._reservation_stat = os.fstat(reservation_fd)
+        finally:
+            os.close(reservation_fd)
 
     def _publish_without_replacing(self) -> bool:
         """Publish under a final name that no other entry had when it was claimed."""
@@ -971,12 +1027,14 @@ class _SecureDownloadTarget:
         return True
 
     def _remove_empty_reservation(self) -> None:
-        """Remove the final-name reservation after a failed rename, if it is still one."""
+        """Remove the final-name reservation after a failed rename, if it is still ours."""
+        if self._reservation_stat is None:
+            return
         try:
             entry_stat = os.stat(self._final_name, dir_fd=self._dir_fd, follow_symlinks=False)
         except OSError:
             return
-        if stat.S_ISREG(entry_stat.st_mode) and entry_stat.st_size == 0:
+        if _stat_matches(entry_stat, self._reservation_stat, self._inode_identity):
             self._unlink_quietly(self._dir_fd, self._final_name)
 
     def abort(self) -> None:

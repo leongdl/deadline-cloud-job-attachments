@@ -1503,9 +1503,10 @@ class TestVfsPidFileRound4:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
         waits = [c.kwargs["mount_wait_seconds"] for c in mock_shutdown.call_args_list]
-        assert len(waits) == 10
-        assert sum(waits) <= vfs_module._MAX_TOTAL_SHUTDOWN_WAIT_SECONDS
-        assert waits[-1] == 0
+        # The first mount uses the whole budget; the other nine are skipped, not given
+        # a zero wait each.
+        assert waits == [vfs_module._MAX_TOTAL_SHUTDOWN_WAIT_SECONDS]
+        assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()
 
     def test_oversized_pid_file_is_refused_by_every_reader(self, tmp_path: Path):
         session_dir = self._make_session(tmp_path)
@@ -1789,4 +1790,42 @@ class TestVfsSubprocessTimeouts:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
         assert [c.args[0] for c in mock_run.call_args_list] == [[m] for m in mounts]
+        assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_kill_all_processes_stops_when_the_total_budget_is_spent(self, tmp_path: Path):
+        """A pid file full of entries whose commands time out must not stall cleanup."""
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        entries = vfs_module._MAX_PID_FILE_ENTRIES
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(
+            "".join(f"{session_dir / f'm{i}'}:{i}:x\n" for i in range(entries))
+        )
+        clock = {"now": 1000.0}
+
+        def slow_command(args, **kwargs):
+            # Each fusermount3 and findmnt run uses its whole timeout.
+            clock["now"] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+        with (
+            patch.object(VFSProcessManager, "get_shutdown_args", side_effect=lambda m, u: [m]),
+            patch(
+                f"{deadline.__package__}.job_attachments.vfs.subprocess.run",
+                side_effect=slow_command,
+            ) as mock_run,
+            patch(
+                f"{deadline.__package__}.job_attachments.vfs.time.monotonic",
+                side_effect=lambda: clock["now"],
+            ),
+            patch(f"{deadline.__package__}.job_attachments.vfs.time.sleep"),
+        ):
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+
+        shut_down = {c.args[0][0] for c in mock_run.call_args_list if c.args[0][0] != "findmnt"}
+        assert 0 < len(shut_down) < entries
+        # The last mount may start just before the budget ends and run its commands to
+        # their timeouts, so allow one fusermount3 and one findmnt beyond the budget.
+        overrun = vfs_module._FUSERMOUNT_TIMEOUT_SECONDS + vfs_module._FINDMNT_TIMEOUT_SECONDS
+        assert clock["now"] - 1000.0 <= vfs_module._MAX_TOTAL_SHUTDOWN_WAIT_SECONDS + overrun
         assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()

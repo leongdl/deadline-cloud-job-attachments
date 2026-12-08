@@ -80,7 +80,7 @@ from ._utils import (
     _is_relative_to,
     _join_s3_paths,
 )
-from ._secure_fs import _has_privilege_boundary, _replace_file_no_untrusted_symlinks
+from ._secure_fs import _replace_file_in_subdirectory
 
 logger = logging.getLogger("deadline.job_attachments.upload")
 
@@ -401,16 +401,17 @@ class S3AssetUploader:
 
         local_manifest_file = Path(manifest_write_dir, input_manifest_folder_name, manifest_name)
         logger.debug(f"Creating local manifest file: {local_manifest_file}")
-        # The worker agent calls this as root with the job-writable session directory as
-        # manifest_write_dir. A path-based mkdir and open there would follow a symbolic
-        # link the job planted, so across a privilege boundary the file is written
-        # through descriptors instead. A same-user caller keeps the path-based write.
-        if _has_privilege_boundary(None, None):  # pragma: posix-only
-            _replace_file_no_untrusted_symlinks(local_manifest_file, manifest.encode())
-        else:
+        if sys.platform == "win32":
             local_manifest_file.parent.mkdir(parents=True, exist_ok=True)
             with open(local_manifest_file, "w") as file:
                 file.write(manifest.encode())
+        else:  # pragma: posix-only
+            # The worker agent calls this with the job-writable session directory as
+            # manifest_write_dir, as root or as an agent user other than the job user.
+            # A path-based mkdir and open there would follow a link the job planted.
+            _replace_file_in_subdirectory(
+                manifest_write_dir, input_manifest_folder_name, manifest_name, manifest.encode()
+            )
 
         return local_manifest_file
 
