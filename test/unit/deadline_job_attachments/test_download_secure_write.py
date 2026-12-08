@@ -32,7 +32,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 import deadline
-from deadline.job_attachments import download, os_file_permission
+from deadline.job_attachments import _secure_fs, download
 from deadline.job_attachments._incremental_downloads import _manifest_s3_downloads
 from deadline.job_attachments._incremental_downloads._manifest_s3_downloads import (
     _download_file,
@@ -340,7 +340,7 @@ class TestDownloadFileSymlinkSafety:
         # Same-user behavior: with no privilege boundary nothing is enforced. Forced off
         # so the test also holds when the suite runs as root.
         monkeypatch.setattr(
-            os_file_permission, "_should_enforce_untrusted_paths", lambda *args, **kwargs: False
+            _secure_fs, "_should_enforce_untrusted_paths", lambda *args, **kwargs: False
         )
         download_dir = tmp_path / "assets"
         real = download_dir / "real-renders"
@@ -643,7 +643,7 @@ class TestParentReferenceEscape:
     ):
         # Same-user behavior, forced so the test also holds when the suite runs as root.
         monkeypatch.setattr(
-            os_file_permission, "_should_enforce_untrusted_paths", lambda *args, **kwargs: False
+            _secure_fs, "_should_enforce_untrusted_paths", lambda *args, **kwargs: False
         )
         download_dir = self._tree_with_deep_link(tmp_path)
 
@@ -1052,7 +1052,7 @@ class TestAtomicPublish:
     def test_create_copy_gives_up_after_too_many_taken_names(self, tmp_path, monkeypatch):
         download_dir = tmp_path / "assets"
         download_dir.mkdir()
-        monkeypatch.setattr(download, "_MAX_COPY_PUBLISH_ATTEMPTS", 2)
+        monkeypatch.setattr(_secure_fs, "_MAX_COPY_PUBLISH_ATTEMPTS", 2)
         real_link = os.link
 
         def always_taken(*args, **kwargs):
@@ -1124,7 +1124,7 @@ class TestSecureWriteGate:
     def test_same_user_has_no_boundary(self, monkeypatch):
         monkeypatch.setattr(os, "geteuid", lambda: 1000)
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda user, group: (1000, {1000}, True),
         )
@@ -1141,7 +1141,7 @@ class TestSecureWriteGate:
     def test_root_with_a_job_user_has_a_boundary(self, monkeypatch):
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda user, group: (1000, {1000}, True),
         )
@@ -1150,7 +1150,7 @@ class TestSecureWriteGate:
     def test_other_non_root_job_user_has_a_boundary(self, monkeypatch):
         monkeypatch.setattr(os, "geteuid", lambda: 1000)
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda user, group: (2000, {2000}, True),
         )

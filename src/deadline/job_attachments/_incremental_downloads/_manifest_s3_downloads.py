@@ -34,8 +34,6 @@ from ..download import (
     _get_num_download_workers,
     _get_new_copy_file_path,
     _ensure_paths_within_directory,
-    _open_secure_download_target,
-    _SecureDownloadTarget,
     _use_secure_download_writes,
     S3_DOWNLOAD_MAX_CONCURRENCY,
 )
@@ -71,6 +69,7 @@ from ..progress_tracker import (
     ProgressReportMetadata,
 )
 from .._utils import _get_long_path_compatible_path
+from .._secure_fs import _SecureDownloadTarget, _open_secure_download_target
 from ...job_attachments._path_mapping import _PathMappingRuleApplier
 
 

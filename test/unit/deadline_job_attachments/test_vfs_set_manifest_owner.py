@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from deadline.job_attachments import os_file_permission
+from deadline.job_attachments import _secure_fs
 from deadline.job_attachments.exceptions import PathOutsideDirectoryError
 from deadline.job_attachments.vfs import VFSProcessManager
 
@@ -35,7 +35,7 @@ class TestVfsSymlinkSafety:
         # A root test process would otherwise look like the job user (uid 0) and skip
         # enforcement. Force the boundary so the tests exercise it as non-root callers do.
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_should_enforce_untrusted_paths",
             lambda uid, identity_complete=True: True,
         )
@@ -110,6 +110,28 @@ class TestVfsSymlinkSafety:
         with pytest.raises(PathOutsideDirectoryError):
             VFSProcessManager.create_mount_point(mount_point, os_user, os_group)
 
+        assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o700
+
+    def test_create_mount_point_without_identity_does_not_follow_symlink_as_root(
+        self, tmp_path, monkeypatch
+    ):
+        """
+        Called as root with no job identity, the old one-argument form must not treat
+        root itself as the job user, which would turn the link check off.
+        """
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        os.chmod(session_dir, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
+        victim = tmp_path / "victim"
+        victim.mkdir()
+        os.chmod(victim, 0o700)
+        (session_dir / "assetroot").symlink_to(victim, target_is_directory=True)
+
+        with pytest.raises(PathOutsideDirectoryError):
+            VFSProcessManager.create_mount_point(session_dir / "assetroot" / "inner")
+
+        assert list(victim.iterdir()) == []
         assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o700
 
     def test_create_mount_point_still_creates_real_directory(self, tmp_path):

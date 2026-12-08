@@ -5,24 +5,21 @@
 from __future__ import annotations
 
 import concurrent.futures
-import errno
 from abc import ABC
 import json
 import os
 import posixpath
 import re
-import secrets
-import stat
 import time
 from collections import defaultdict
 from copy import copy
 from datetime import datetime
-from dataclasses import replace
+from dataclasses import replace as _dataclass_replace
 from fnmatch import fnmatch
 from itertools import chain
 from logging import Logger, LoggerAdapter, getLogger
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, DefaultDict, List, Optional, Tuple, Union
+from typing import Any, BinaryIO as _BinaryIO, Callable, DefaultDict, List, Optional, Tuple, Union
 
 import boto3
 from boto3.s3.transfer import ProgressCallbackInvoker
@@ -44,7 +41,7 @@ from .exceptions import (
     PathOutsideDirectoryError,
     JobAttachmentsError,
     MissingAssetRootError,
-    VFSFailedToMountError,
+    VFSFailedToMountError as _VFSFailedToMountError,
 )
 from .vfs import (
     VFSProcessManager,
@@ -74,12 +71,18 @@ from .os_file_permission import (
     FileSystemPermissionSettings,
     PosixFileSystemPermissionSettings,
     WindowsFileSystemPermissionSettings,
-    _OPEN_DEFAULT_CREATE_MODE,
-    _has_privilege_boundary,
-    _open_directory_no_untrusted_symlinks,
-    _reject_parent_references,
     _set_fs_group_for_posix,
     _set_fs_permission_for_windows,
+)
+from ._secure_fs import (
+    _SecureDownloadTarget,
+    _create_file_exclusive_at,
+    _ensure_directory_no_untrusted_symlinks,
+    _has_privilege_boundary,
+    _new_random_name,
+    _open_directory_no_untrusted_symlinks,
+    _open_regular_file_at,
+    _open_secure_download_target,
 )
 from ._utils import (
     _get_long_path_compatible_path,
@@ -433,462 +436,6 @@ def _use_secure_download_writes(os_user: Optional[str], os_group: Optional[str])
     return _has_privilege_boundary(os_user, os_group)
 
 
-_DOWNLOAD_FILE_OPEN_FLAGS = (
-    os.O_WRONLY
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_NONBLOCK", 0)
-    | getattr(os, "O_CLOEXEC", 0)
-)
-
-
-_PUBLISH_RENAME = "rename"
-"""Publish by renaming the temporary entry over the final name (OVERWRITE)."""
-_PUBLISH_LINK_SKIP = "link-skip"
-"""Publish under an absent final name; skip if it appeared during the download."""
-_PUBLISH_LINK_COPY = "link-copy"
-"""Publish under a free copy name; pick the next if it was taken."""
-
-_MAX_COPY_PUBLISH_ATTEMPTS = 100
-"""How many copy names a CREATE_COPY publish tries before it gives up."""
-
-_HARD_LINK_UNSUPPORTED_ERRNOS = frozenset(
-    code
-    for code in (
-        getattr(errno, "EPERM", None),
-        getattr(errno, "ENOTSUP", None),
-        getattr(errno, "EOPNOTSUPP", None),
-        getattr(errno, "ENOSYS", None),
-        getattr(errno, "EMLINK", None),
-    )
-    if code is not None
-)
-"""
-Errors from os.link that mean the file system has no hard links for this file. FAT32
-on Linux returns EPERM, and exFAT on macOS returns ENOTSUP.
-"""
-
-
-def _new_download_temp_name() -> str:
-    return f".deadline-download-{secrets.token_hex(8)}"
-
-
-def _has_stable_inode_identity(
-    dir_fd: int, name: str, file_stat: os.stat_result
-) -> bool:  # pragma: posix-only
-    """
-    Whether lstat of ``name`` reports the same inode as fstat of the file just created.
-
-    Some file systems (exFAT on macOS) report a placeholder inode number from fstat and
-    the real one from lstat, so the two never match. On those, a created entry is
-    matched by its type, link count and size instead; see ``_entry_matches_open_file``.
-    """
-    try:
-        entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
-        return False
-    if (entry_stat.st_dev, entry_stat.st_ino) == (file_stat.st_dev, file_stat.st_ino):
-        return True
-    download_logger.debug(
-        f"lstat and fstat report different inodes for {name}; matching the download by "
-        "type, link count and size because this file system has no stable inode numbers."
-    )
-    return False
-
-
-def _entry_matches_open_file(
-    dir_fd: int, name: str, file_fd: int, inode_identity: bool
-) -> bool:  # pragma: posix-only
-    """
-    Whether the directory entry ``name`` still refers to the file open at ``file_fd``.
-
-    With ``inode_identity`` the device and inode numbers must match. Without it the
-    entry must be a regular file with one link and the size of the open file. That
-    weaker test still refuses a symbolic link, a hard link to another file and a
-    special file, so publishing the entry cannot redirect a write. A job user who
-    replaces the temporary entry with a regular file of the same size gets that file
-    published, which gives it nothing it could not write under the final name anyway.
-    """
-    try:
-        entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        file_stat = os.fstat(file_fd)
-    except OSError:
-        return False
-    if inode_identity:
-        return (entry_stat.st_dev, entry_stat.st_ino) == (file_stat.st_dev, file_stat.st_ino)
-    return (
-        stat.S_ISREG(entry_stat.st_mode)
-        and entry_stat.st_nlink == 1
-        and entry_stat.st_size == file_stat.st_size
-    )
-
-
-class _SecureDownloadTarget:  # pragma: posix-only
-    """
-    A download destination opened relative to a securely opened parent directory.
-
-    The parent directory is opened with the no-untrusted-symlink walk and the file is
-    created relative to that descriptor with O_NOFOLLOW, so a symbolic link raced into
-    the destination path cannot redirect the write (or the timestamp update) onto a
-    file outside the download tree.
-
-    Every download is written to a temporary ``.deadline-download-*`` entry in the same
-    directory and published under its final name only after it succeeds, so a killed
-    download never leaves a partial file under the final name:
-
-    - OVERWRITE renames the temporary entry over the final name. Rename replaces the
-      directory entry and never follows a link there.
-    - SKIP and CREATE_COPY hard-link the temporary entry to the final name with
-      ``linkat`` (no AT_SYMLINK_FOLLOW), which fails if the final name exists, and then
-      unlink the temporary entry. The final name is never replaced. If it appeared
-      while the download ran, SKIP discards the download and CREATE_COPY moves on to
-      the next copy name. On a file system without hard links, an exclusive create
-      reserves the final name instead and the temporary entry is renamed over it.
-
-    The object owns the directory descriptor, the file object, and a duplicate file
-    descriptor used for the timestamp update and the identity checks. ``commit`` or
-    ``abort`` releases them.
-    """
-
-    def __init__(
-        self,
-        dir_fd: int,
-        final_name: str,
-        write_name: str,
-        path: Path,
-        file_fd: int,
-        publish_mode: str = _PUBLISH_RENAME,
-        next_copy_name: Optional[Callable[[], str]] = None,
-    ) -> None:
-        self._dir_fd = dir_fd
-        self._final_name = final_name
-        self._write_name = write_name
-        self._publish_mode = publish_mode
-        self._next_copy_name = next_copy_name
-        self._hard_links_supported = True
-        self._inode_identity = True
-        self.path = path
-        self._closed = False
-        try:
-            file_stat = os.fstat(file_fd)
-            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink > 1:
-                raise PathOutsideDirectoryError(
-                    f"The download destination is not a regular, single-link file: {path}"
-                )
-            self._inode_identity = _has_stable_inode_identity(dir_fd, write_name, file_stat)
-            # A duplicate descriptor keeps the file reachable for os.utime and the
-            # identity checks even if the transfer library closes the file object.
-            self._utime_fd = os.dup(file_fd)
-            try:
-                self.fileobj: BinaryIO = os.fdopen(file_fd, "wb")
-            except BaseException:
-                os.close(self._utime_fd)
-                raise
-        except BaseException:
-            # The entry was created by this download. Remove it (only if the name still
-            # refers to the file that was created) so a failed setup leaves no orphan.
-            if _entry_matches_open_file(dir_fd, write_name, file_fd, self._inode_identity):
-                self._unlink_quietly(dir_fd, write_name)
-            try:
-                os.close(file_fd)
-            except OSError:
-                # The descriptor is already unusable; the original error is re-raised.
-                pass
-            raise
-
-    @staticmethod
-    def _unlink_quietly(dir_fd: int, name: str) -> None:
-        try:
-            os.unlink(name, dir_fd=dir_fd)
-        except OSError:
-            # Cleanup is best effort: the entry may already be gone. Unlink never
-            # follows a link, so a failure here cannot affect a file outside the tree.
-            pass
-
-    def reset(self) -> None:
-        """Discard partial content before a retried download."""
-        self.fileobj.seek(0)
-        self.fileobj.truncate()
-
-    def _release(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if not self.fileobj.closed:
-                self.fileobj.close()
-        finally:
-            try:
-                os.close(self._utime_fd)
-            finally:
-                os.close(self._dir_fd)
-
-    def commit(self, mtime: float) -> bool:
-        """
-        Flush the file, set its timestamps through its descriptor, and publish it.
-
-        Returns True when the file was published under ``self.path``. Returns False when
-        a SKIP download found that the final name appeared while it ran; the download
-        is then discarded and nothing under the final name changes.
-        """
-        try:
-            if not self.fileobj.closed:
-                self.fileobj.close()
-            os.utime(self._utime_fd, (mtime, mtime))
-            # Publish only the file this download wrote. If the job replaced the
-            # temporary entry (for example with a link), do not publish its entry.
-            if not self._entry_is_written_file():
-                raise PathOutsideDirectoryError(
-                    f"The temporary download entry was replaced before it was "
-                    f"published: {self.path}"
-                )
-            if self._publish_mode == _PUBLISH_RENAME:
-                os.rename(
-                    self._write_name,
-                    self._final_name,
-                    src_dir_fd=self._dir_fd,
-                    dst_dir_fd=self._dir_fd,
-                )
-                published = True
-            else:
-                published = self._publish_without_replacing()
-        except BaseException:
-            self.abort()
-            raise
-        if not published:
-            self.abort()
-            return False
-        self._release()
-        return True
-
-    def _claim_final_name(self) -> None:
-        """
-        Make the final name refer to the download, failing with FileExistsError if any
-        entry already has it. A hard link does it in one step. Without hard links, an
-        exclusive create reserves the name and never follows a link there.
-        """
-        if self._hard_links_supported:
-            os.link(
-                self._write_name,
-                self._final_name,
-                src_dir_fd=self._dir_fd,
-                dst_dir_fd=self._dir_fd,
-                follow_symlinks=False,
-            )
-            return
-        reservation_fd = os.open(
-            self._final_name,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-            dir_fd=self._dir_fd,
-        )
-        os.close(reservation_fd)
-
-    def _publish_without_replacing(self) -> bool:
-        """Publish under a final name that no other entry had when it was claimed."""
-        attempts = 0
-        while True:
-            try:
-                self._claim_final_name()
-                break
-            except FileExistsError:
-                if self._publish_mode == _PUBLISH_LINK_SKIP:
-                    return False
-                attempts += 1
-                if self._next_copy_name is None or attempts >= _MAX_COPY_PUBLISH_ATTEMPTS:
-                    raise
-                self._final_name = self._next_copy_name()
-                self.path = self.path.with_name(self._final_name)
-            except OSError as e:
-                if not self._hard_links_supported or e.errno not in _HARD_LINK_UNSUPPORTED_ERRNOS:
-                    raise
-                download_logger.debug(
-                    f"Hard links are not available next to {self.path} ({e}); reserving "
-                    "the final name with an exclusive create instead."
-                )
-                self._hard_links_supported = False
-
-        if not self._hard_links_supported:
-            # Rename replaces the reservation's directory entry and never follows a
-            # link. If the reservation was swapped meanwhile, only that entry goes.
-            try:
-                os.rename(
-                    self._write_name,
-                    self._final_name,
-                    src_dir_fd=self._dir_fd,
-                    dst_dir_fd=self._dir_fd,
-                )
-            except BaseException:
-                self._remove_empty_reservation()
-                raise
-            return True
-
-        try:
-            os.unlink(self._write_name, dir_fd=self._dir_fd)
-        except OSError as e:
-            # The file is published; only the extra temporary link is left behind.
-            download_logger.warning(
-                f"Could not remove the temporary download entry {self._write_name} "
-                f"next to {self.path}: {e}"
-            )
-        return True
-
-    def _remove_empty_reservation(self) -> None:
-        """Remove the final-name reservation after a failed rename, if it is still one."""
-        try:
-            entry_stat = os.stat(self._final_name, dir_fd=self._dir_fd, follow_symlinks=False)
-        except OSError:
-            return
-        if stat.S_ISREG(entry_stat.st_mode) and entry_stat.st_size == 0:
-            self._unlink_quietly(self._dir_fd, self._final_name)
-
-    def abort(self) -> None:
-        """Remove the entry this download created, if it is still the same file."""
-        if self._closed:
-            return
-        try:
-            if not self.fileobj.closed:
-                self.fileobj.close()
-        except OSError:
-            # The file is being discarded, so a failed flush loses nothing.
-            pass
-        try:
-            if self._entry_is_written_file():
-                self._unlink_quietly(self._dir_fd, self._write_name)
-        finally:
-            self._release()
-
-    def _entry_is_written_file(self) -> bool:
-        """Whether the write name still refers to the file this download created."""
-        return _entry_matches_open_file(
-            self._dir_fd, self._write_name, self._utime_fd, self._inode_identity
-        )
-
-
-def _entry_exists_at(dir_fd: int, name: str) -> bool:  # pragma: posix-only
-    """Whether any directory entry (a link included) named ``name`` is below ``dir_fd``."""
-    try:
-        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _create_download_file_at(dir_fd: int, name: str) -> int:  # pragma: posix-only
-    """
-    Create ``name`` below ``dir_fd`` exclusively, never following a link there. The
-    umask applies to the mode, as it does for the path-based download.
-    """
-    return os.open(
-        name,
-        _DOWNLOAD_FILE_OPEN_FLAGS | os.O_CREAT | os.O_EXCL,
-        _OPEN_DEFAULT_CREATE_MODE,
-        dir_fd=dir_fd,
-    )
-
-
-def _open_secure_download_target(  # pragma: posix-only
-    local_file_path: Path,
-    file_conflict_resolution: Optional[FileConflictResolution],
-    collision_lock: Lock,
-    collision_file_dict: DefaultDict[str, int],
-    os_user: Optional[str] = None,
-    os_group: Optional[str] = None,
-) -> Optional[_SecureDownloadTarget]:
-    """
-    Open the destination of one download without following an untrusted symbolic link.
-
-    Returns None when any entry (a link included) already has the name and
-    ``file_conflict_resolution`` is SKIP. Every mode writes to a temporary entry that
-    ``commit`` publishes; see ``_SecureDownloadTarget``.
-
-    ``os_user``/``os_group`` identify the job user. When they are None and this process
-    runs as root, every symbolic link in the parent path is refused, because nothing
-    proves the job user cannot replace it. A same-user caller keeps its own link layout.
-    """
-    # abspath collapses ".." textually while the kernel applies it after following a
-    # link, so a path with ".." could pass a link-resolving containment check and
-    # still be written elsewhere. Callers normalize manifest paths first.
-    path_text = os.fspath(local_file_path)
-    _reject_parent_references(path_text)
-    absolute_path = os.path.abspath(path_text)
-    parent, name = os.path.split(absolute_path)
-    if name in ("", ".", ".."):
-        raise PathOutsideDirectoryError(f"The download path is not a file: {local_file_path}")
-
-    try:
-        dir_fd, _ = _open_directory_no_untrusted_symlinks(parent, os_user, os_group, create=True)
-    except PathOutsideDirectoryError:
-        raise
-    except OSError as e:
-        raise OSError(
-            f"Failed to create download directory '{parent}': {e}. "
-            "If this path was configured on a different operating system, re-run the "
-            "download and choose a valid local path when prompted."
-        ) from e
-
-    publish_mode: str
-    next_copy_name: Optional[Callable[[], str]] = None
-    try:
-        final_name = name
-        if file_conflict_resolution == FileConflictResolution.SKIP:
-            if _entry_exists_at(dir_fd, name):
-                os.close(dir_fd)
-                return None
-            publish_mode = _PUBLISH_LINK_SKIP
-        elif file_conflict_resolution == FileConflictResolution.OVERWRITE:
-            publish_mode = _PUBLISH_RENAME
-        elif file_conflict_resolution == FileConflictResolution.CREATE_COPY:
-            # Same naming as _get_new_copy_file_path: "<stem> (<n>)<suffix>".
-            name_path = Path(name)
-            collision_key = str(local_file_path)
-
-            def next_free_copy_name(start_with_name: bool = False) -> str:
-                with collision_lock:
-                    if start_with_name and not _entry_exists_at(dir_fd, name):
-                        return name
-                    num = collision_file_dict[collision_key]
-                    while True:
-                        num += 1
-                        candidate = f"{name_path.stem} ({num}){name_path.suffix}"
-                        if not _entry_exists_at(dir_fd, candidate):
-                            break
-                    collision_file_dict[collision_key] = num
-                    return candidate
-
-            final_name = next_free_copy_name(start_with_name=True)
-            publish_mode = _PUBLISH_LINK_COPY
-            next_copy_name = next_free_copy_name
-        else:
-            raise ValueError(
-                f"Unknown choice for file conflict resolution: {file_conflict_resolution}"
-            )
-        write_name = _new_download_temp_name()
-        file_fd = _create_download_file_at(dir_fd, write_name)
-    except OSError as e:
-        os.close(dir_fd)
-        if e.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "ENXIO", -1)):
-            raise PathOutsideDirectoryError(
-                f"Refusing to write a download through a symbolic link: {local_file_path}"
-            ) from e
-        raise
-    except BaseException:
-        os.close(dir_fd)
-        raise
-
-    final_path = _get_long_path_compatible_path(local_file_path.parent.joinpath(final_name))
-    try:
-        return _SecureDownloadTarget(
-            dir_fd, final_name, write_name, final_path, file_fd, publish_mode, next_copy_name
-        )
-    except BaseException:
-        os.close(dir_fd)
-        raise
-
-
 def download_files_in_directory(
     s3_settings: JobAttachmentS3Settings,
     attachments: Attachments,
@@ -1022,7 +569,7 @@ def download_file(
     )
 
     secure_target: Optional[_SecureDownloadTarget] = None
-    download_target: Union[str, BinaryIO]
+    download_target: Union[str, _BinaryIO]
     if _use_secure_download_writes(os_user, os_group):  # pragma: posix-only
         # The containment check above is path-based. The descriptor-relative open is
         # what prevents a symlink raced into the path from redirecting the write.
@@ -1119,7 +666,7 @@ def _transfer_download_file(
     transfer_manager: Any,
     s3_bucket: str,
     s3_key: str,
-    download_target: Union[str, BinaryIO],
+    download_target: Union[str, _BinaryIO],
     secure_target: Optional[_SecureDownloadTarget],
     local_file_path: Path,
     progress_tracker: Optional[ProgressTracker],
@@ -1718,17 +1265,8 @@ def _write_manifest_to_temp_file(  # pragma: posix-only
         os.fspath(dir), os_user, os_group, create=False
     )
     try:
-        file_name = f"deadline-merged-manifest-{secrets.token_hex(16)}.json"
-        file_fd = os.open(
-            file_name,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-            dir_fd=dir_fd,
-        )
+        file_name = _new_random_name("deadline-merged-manifest-", ".json")
+        file_fd = _create_file_exclusive_at(dir_fd, file_name, 0o600)
         with os.fdopen(file_fd, "w") as file:
             file.write(manifest.encode())
         return os.path.join(os.fspath(dir), file_name)
@@ -1760,30 +1298,13 @@ def _read_manifest_file(  # pragma: posix-only
     Returns:
         BaseAssetManifest : Single decoded manifest
     """
-    manifest_path = os.path.abspath(os.fspath(input_manifest_path))
-    manifest_dir = os.path.dirname(manifest_path) or "."
-    manifest_name = os.path.basename(manifest_path)
+    manifest_dir, manifest_name = os.path.split(os.path.abspath(os.fspath(input_manifest_path)))
     dir_fd, _ = _open_directory_no_untrusted_symlinks(manifest_dir, os_user, os_group)
     try:
-        file_fd = os.open(
-            manifest_name,
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NONBLOCK", 0),
-            dir_fd=dir_fd,
+        file_fd, manifest_stat = _open_regular_file_at(
+            dir_fd, manifest_name, os.O_RDONLY, "The input manifest"
         )
         try:
-            manifest_stat = os.fstat(file_fd)
-            if not stat.S_ISREG(manifest_stat.st_mode):
-                raise PathOutsideDirectoryError(
-                    f"Manifest path is not a regular file: {input_manifest_path}"
-                )
-            if manifest_stat.st_nlink > 1:
-                raise PathOutsideDirectoryError(
-                    "Manifest file has multiple hard links and cannot be safely read: "
-                    f"{input_manifest_path}"
-                )
             if manifest_stat.st_size > _MAX_MANIFEST_FILE_BYTES:
                 raise JobAttachmentsError(
                     f"Manifest file is larger than {_MAX_MANIFEST_FILE_BYTES} bytes and "
@@ -1838,7 +1359,7 @@ def handle_existing_vfs(
     )
     if input_manifest_path is None:
         # Mounting again over a live mount would stack a second VFS on top of it.
-        raise VFSFailedToMountError(
+        raise _VFSFailedToMountError(
             f"A VFS is already mounted at {mount_point}, but its input manifest could not "
             "be found, so it cannot be replaced."
         )
@@ -1853,7 +1374,7 @@ def handle_existing_vfs(
         session_dir=session_dir, mount_point=mount_point, os_user=os_user
     )
     if not killed and VFSProcessManager.is_mount(mount_point, timeout_result=True):
-        raise VFSFailedToMountError(
+        raise _VFSFailedToMountError(
             f"The existing VFS at {mount_point} could not be shut down, so it cannot be replaced."
         )
 
@@ -1897,25 +1418,19 @@ def mount_vfs_from_manifests(  # pragma: posix-only
     # Create the VFS directories through the no-untrusted-symlink walk. The session
     # directory is job-writable, so a plain mkdir could follow a planted symlink and
     # create directories outside the session as root.
-    cache_dir_fd, _ = _open_directory_no_untrusted_symlinks(
+    _ensure_directory_no_untrusted_symlinks(
         os.fspath(asset_cache_hash_path),
         fs_permission_settings.os_user,
         fs_permission_settings.os_group,
-        create=True,
     )
-    os.close(cache_dir_fd)
 
     _set_fs_group([str(asset_cache_hash_path)], str(vfs_cache_dir), fs_permission_settings)
 
     manifest_dir: Path = session_dir / VFS_MANIFEST_FOLDER_IN_SESSION
-    manifest_dir_fd, _ = _open_directory_no_untrusted_symlinks(
-        os.fspath(manifest_dir),
-        fs_permission_settings.os_user,
-        fs_permission_settings.os_group,
-        create=True,
+    _ensure_directory_no_untrusted_symlinks(
+        os.fspath(manifest_dir), fs_permission_settings.os_user, fs_permission_settings.os_group
     )
-    os.close(manifest_dir_fd)
-    manifest_dir_permissions = replace(
+    manifest_dir_permissions = _dataclass_replace(
         VFS_MANIFEST_FOLDER_PERMISSIONS,
         os_user=fs_permission_settings.os_user,
         os_group=fs_permission_settings.os_group,
@@ -1924,13 +1439,9 @@ def mount_vfs_from_manifests(  # pragma: posix-only
     _set_fs_group([str(manifest_dir)], str(manifest_dir), manifest_dir_permissions)
 
     vfs_logs_dir: Path = session_dir / VFS_LOGS_FOLDER_IN_SESSION
-    logs_dir_fd, _ = _open_directory_no_untrusted_symlinks(
-        os.fspath(vfs_logs_dir),
-        fs_permission_settings.os_user,
-        fs_permission_settings.os_group,
-        create=True,
+    _ensure_directory_no_untrusted_symlinks(
+        os.fspath(vfs_logs_dir), fs_permission_settings.os_user, fs_permission_settings.os_group
     )
-    os.close(logs_dir_fd)
 
     _set_fs_group([str(vfs_logs_dir)], str(vfs_logs_dir), fs_permission_settings)
 

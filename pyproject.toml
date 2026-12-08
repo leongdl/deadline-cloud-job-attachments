@@ -144,8 +144,11 @@ fail_under = 79
 # https://github.com/wemake-services/coverage-conditional-plugin
 [tool.coverage.coverage_conditional_plugin.omit]
 "sys_platform != 'win32'" = ["src/deadline/job_attachments/_windows/*.py"]
-# The VFS is Linux-only, and its file handling uses POSIX descriptor calls.
-"sys_platform == 'win32'" = ["src/deadline/job_attachments/vfs.py"]
+# The VFS is Linux-only, and _secure_fs.py holds POSIX-only descriptor operations.
+"sys_platform == 'win32'" = [
+  "src/deadline/job_attachments/vfs.py",
+  "src/deadline/job_attachments/_secure_fs.py",
+]
 
 [tool.coverage.coverage_conditional_plugin.rules]
 # This cannot be empty otherwise coverage-conditional-plugin crashes with:

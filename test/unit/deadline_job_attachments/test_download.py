@@ -66,7 +66,7 @@ from deadline.job_attachments.download import (
     TEMP_DOWNLOAD_ADDED_CHARS_LENGTH,
 )
 from deadline.job_attachments import download
-from deadline.job_attachments import os_file_permission
+from deadline.job_attachments import _secure_fs
 from deadline.job_attachments._utils import (
     WINDOWS_UNC_PATH_STRING_PREFIX,
     _get_long_path_compatible_path,
@@ -2883,7 +2883,7 @@ def test_write_manifest_to_temp_file_refuses_symlinked_directory(
     manifest_dir = tmp_path / "manifests"
     manifest_dir.symlink_to(victim, target_is_directory=True)
     monkeypatch.setattr(
-        os_file_permission,
+        _secure_fs,
         "_should_enforce_untrusted_paths",
         lambda uid, identity_complete=True: True,
     )

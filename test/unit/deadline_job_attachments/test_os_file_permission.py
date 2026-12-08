@@ -25,12 +25,14 @@ from pathlib import Path
 
 import pytest
 
-from deadline.job_attachments import os_file_permission
-from deadline.job_attachments.os_file_permission import (
-    PosixFileSystemPermissionSettings,
+from deadline.job_attachments import _secure_fs
+from deadline.job_attachments._secure_fs import (
     _change_permission_for_posix_no_follow,
     _is_untrusted_writable,
     _open_directory_no_untrusted_symlinks,
+)
+from deadline.job_attachments.os_file_permission import (
+    PosixFileSystemPermissionSettings,
     _set_fs_group_for_posix,
 )
 from deadline.job_attachments.exceptions import PathOutsideDirectoryError
@@ -90,7 +92,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         # A root test process would otherwise look like the job user (uid 0) and skip
         # enforcement. Force the boundary so the tests exercise it as non-root callers do.
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_should_enforce_untrusted_paths",
             lambda uid, identity_complete=True: True,
         )
@@ -99,7 +101,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         """Resolve the job identity to a uid that owns none of the test directories."""
         job_uid = os.getuid() + 1
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda os_user, os_group: (job_uid, set(), True),
         )
@@ -487,7 +489,7 @@ class TestSetFsGroupForPosixSymlinkSafety:
         """
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda os_user, os_group: (None, set(), False),
         )
@@ -518,7 +520,7 @@ class TestStickyDirectoryAndContainingDirectory:
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         # Force the boundary even when the test process is itself root.
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_should_enforce_untrusted_paths",
             lambda uid, identity_complete=True: True,
         )
@@ -526,7 +528,7 @@ class TestStickyDirectoryAndContainingDirectory:
     def _simulate_job_identity(self, monkeypatch, gids=frozenset()):
         job_uid = os.getuid() + 1
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda os_user, os_group: (job_uid, set(gids), True),
         )
@@ -677,7 +679,7 @@ class TestStickyDirectoryAndContainingDirectory:
         # This test is about link resolution, not trust. Under a root test process with
         # no identity, every link in a non-root-owned directory would be refused.
         monkeypatch.setattr(
-            os_file_permission, "_should_enforce_untrusted_paths", lambda *args, **kwargs: False
+            _secure_fs, "_should_enforce_untrusted_paths", lambda *args, **kwargs: False
         )
 
         fd, _ = _open_directory_no_untrusted_symlinks(str(tmp_path / "alias" / "rel"), None, None)
@@ -703,7 +705,7 @@ class TestStickyDirectoryAndContainingDirectory:
         monkeypatch.setattr(os, "readlink", _no_proc_readlink)
         fd = os.open(real, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            assert os_file_permission._directory_path_for_fd(fd, str(tmp_path / "tmp")) == str(
+            assert _secure_fs._directory_path_for_fd(fd, str(tmp_path / "tmp")) == str(
                 real.resolve()
             )
         finally:
@@ -750,7 +752,7 @@ class TestRootAgentWithoutJobIdentity:
             return os.stat_result(values)
 
         monkeypatch.setattr(os, "fstat", fake_fstat)
-        monkeypatch.setattr(os_file_permission, "_has_posix_acl", lambda fd: False)
+        monkeypatch.setattr(_secure_fs, "_has_posix_acl", lambda fd: False)
         monkeypatch.setattr(os, "geteuid", lambda: 0)
 
     def _ancestors(self, path: Path):
@@ -808,7 +810,7 @@ class TestRootAgentWithoutJobIdentity:
             monkeypatch, self._ancestors(target.parent), holder, holder_mode=0o755
         )
         monkeypatch.setattr(
-            os_file_permission,
+            _secure_fs,
             "_resolve_untrusted_identity",
             lambda os_user, os_group: (None, set(), False),
         )

@@ -2,18 +2,16 @@
 
 import logging
 import os
-import re
+import re as _re
 import shutil
-import stat
 import subprocess
-import sys
 import time
 from pathlib import Path
 import threading
 from typing import Callable, Dict, List, Tuple, Union, Optional
 
 from .exceptions import (
-    PathOutsideDirectoryError,
+    PathOutsideDirectoryError as _PathOutsideDirectoryError,
     SystemCommandNotFoundError,
     VFSExecutableMissingError,
     VFSFailedToMountError,
@@ -21,11 +19,14 @@ from .exceptions import (
     VFSRunPathNotSetError,
 )
 
-from .os_file_permission import (
+from .os_file_permission import PosixFileSystemPermissionSettings
+from ._secure_fs import (
     _OPEN_DEFAULT_CREATE_MODE,
-    PosixFileSystemPermissionSettings,
+    _ensure_directory_no_untrusted_symlinks,
     _open_directory_no_untrusted_symlinks,
+    _open_regular_file_at,
     _resolve_gid_for_group,
+    _set_group_and_mode_at,
 )
 
 log = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ _MAX_TOTAL_SHUTDOWN_WAIT_SECONDS = 120
 # agent, so each run is bounded. A timeout is treated as a failed command.
 _FUSERMOUNT_TIMEOUT_SECONDS = 30
 _FINDMNT_TIMEOUT_SECONDS = 10
-_PID_LINE_PATTERN = re.compile(r"^(.*):([0-9]+):(.*)$")
+_PID_LINE_PATTERN = _re.compile(r"^(.*):([0-9]+):(.*)$")
 
 VFS_CACHE_REL_PATH_IN_SESSION = ".vfs_object_cache"
 VFS_MANIFEST_FOLDER_IN_SESSION = ".vfs_manifests"
@@ -138,33 +139,24 @@ class VFSProcessManager(object):
         """
         Open the VFS pid file relative to a securely opened session directory.
 
-        O_NOFOLLOW prevents a job-planted symlink from redirecting the root operation
-        onto another file. O_NONBLOCK plus an fstat check keeps a FIFO from blocking the
-        agent. Hard-linked pid files are rejected because they alias another inode.
+        The job user can write the session directory, so the name is opened without
+        following a link or blocking on a FIFO, and anything but a regular single-link
+        file no larger than _MAX_PID_FILE_BYTES is refused. When ``flags`` contains
+        O_CREAT, the umask narrows the new file's mode as it does for open().
         """
-        if sys.platform == "win32":
-            raise EnvironmentError("The VFS is only supported on POSIX systems.")
-        fd = os.open(
+        fd, pid_stat = _open_regular_file_at(
+            session_fd,
             DEADLINE_VFS_PID_FILE_NAME,
-            flags | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
-            # Only used with O_CREAT; the umask narrows it as it did for open().
-            _OPEN_DEFAULT_CREATE_MODE,
-            dir_fd=session_fd,
+            flags,
+            "The VFS pid file",
+            mode=_OPEN_DEFAULT_CREATE_MODE,
         )
-        try:
-            pid_stat = os.fstat(fd)
-            if not stat.S_ISREG(pid_stat.st_mode) or pid_stat.st_nlink > 1:
-                raise PathOutsideDirectoryError(
-                    f"VFS pid file is not a regular, single-link file: {DEADLINE_VFS_PID_FILE_NAME}"
-                )
-            if pid_stat.st_size > _MAX_PID_FILE_BYTES:
-                raise PathOutsideDirectoryError(
-                    f"VFS pid file is larger than {_MAX_PID_FILE_BYTES} bytes: "
-                    f"{DEADLINE_VFS_PID_FILE_NAME}"
-                )
-        except BaseException:
+        if pid_stat.st_size > _MAX_PID_FILE_BYTES:
             os.close(fd)
-            raise
+            raise _PathOutsideDirectoryError(
+                f"VFS pid file is larger than {_MAX_PID_FILE_BYTES} bytes: "
+                f"{DEADLINE_VFS_PID_FILE_NAME}"
+            )
         return fd
 
     @staticmethod
@@ -177,7 +169,7 @@ class VFSProcessManager(object):
         """
         content = file.read(_MAX_PID_FILE_BYTES + 1)
         if len(content) > _MAX_PID_FILE_BYTES:
-            raise PathOutsideDirectoryError(
+            raise _PathOutsideDirectoryError(
                 f"VFS pid file is larger than {_MAX_PID_FILE_BYTES} bytes: "
                 f"{DEADLINE_VFS_PID_FILE_NAME}"
             )
@@ -285,7 +277,7 @@ class VFSProcessManager(object):
             except FileNotFoundError:
                 log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
                 return
-            except (OSError, PathOutsideDirectoryError) as e:
+            except (OSError, _PathOutsideDirectoryError) as e:
                 log.warning(
                     f"Refusing to read VFS pid file at "
                     f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
@@ -301,7 +293,7 @@ class VFSProcessManager(object):
             try:
                 with os.fdopen(pid_fd, "r") as file:
                     lines = cls._read_pid_file_lines(file)
-            except (OSError, PathOutsideDirectoryError, UnicodeDecodeError) as e:
+            except (OSError, _PathOutsideDirectoryError, UnicodeDecodeError) as e:
                 log.warning(
                     f"Refusing to read VFS pid file at "
                     f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
@@ -408,7 +400,7 @@ class VFSProcessManager(object):
             except FileNotFoundError:
                 log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
                 return False
-            except (OSError, PathOutsideDirectoryError) as e:
+            except (OSError, _PathOutsideDirectoryError) as e:
                 log.warning(
                     f"Refusing to modify VFS pid file at "
                     f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
@@ -417,7 +409,7 @@ class VFSProcessManager(object):
             with os.fdopen(pid_fd, "r+") as file:
                 try:
                     lines = cls._read_pid_file_lines(file)
-                except (PathOutsideDirectoryError, UnicodeDecodeError) as e:
+                except (_PathOutsideDirectoryError, UnicodeDecodeError) as e:
                     log.warning(
                         f"Refusing to modify VFS pid file at "
                         f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
@@ -467,7 +459,7 @@ class VFSProcessManager(object):
             except FileNotFoundError:
                 log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
                 return None
-            except (OSError, PathOutsideDirectoryError) as e:
+            except (OSError, _PathOutsideDirectoryError) as e:
                 log.warning(
                     f"Refusing to read VFS pid file at "
                     f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
@@ -476,7 +468,7 @@ class VFSProcessManager(object):
             try:
                 with os.fdopen(pid_fd, "r") as file:
                     lines = cls._read_pid_file_lines(file)
-            except (OSError, PathOutsideDirectoryError, UnicodeDecodeError) as e:
+            except (OSError, _PathOutsideDirectoryError, UnicodeDecodeError) as e:
                 log.warning(
                     f"Refusing to read VFS pid file at "
                     f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
@@ -505,35 +497,19 @@ class VFSProcessManager(object):
                 log.warning(f"VFS manifest path is outside the manifest directory: {manifest_path}")
                 return None
             manifest_name = os.path.basename(manifest_path_abs)
-            if manifest_name in ("", ".", ".."):
-                log.warning(f"VFS manifest path is not a file: {manifest_path}")
-                return None
             try:
                 manifest_dir_fd, _ = _open_directory_no_untrusted_symlinks(
                     manifest_dir_abs, os_user, os_group
                 )
                 try:
-                    manifest_fd = os.open(
-                        manifest_name,
-                        os.O_RDONLY
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_CLOEXEC", 0)
-                        | getattr(os, "O_NONBLOCK", 0),
-                        dir_fd=manifest_dir_fd,
+                    manifest_fd, _ = _open_regular_file_at(
+                        manifest_dir_fd, manifest_name, os.O_RDONLY, "The VFS input manifest"
                     )
-                    try:
-                        manifest_stat = os.fstat(manifest_fd)
-                        if not stat.S_ISREG(manifest_stat.st_mode) or manifest_stat.st_nlink > 1:
-                            log.warning(
-                                f"VFS manifest is not a regular, single-link file: {manifest_path}"
-                            )
-                            return None
-                    finally:
-                        os.close(manifest_fd)
+                    os.close(manifest_fd)
                 finally:
                     os.close(manifest_dir_fd)
-            except (OSError, PathOutsideDirectoryError):
-                log.warning(f"Expected VFS input manifest at {manifest_path}")
+            except (OSError, _PathOutsideDirectoryError) as e:
+                log.warning(f"Expected VFS input manifest at {manifest_path}: {e}")
                 return None
             return Path(manifest_dir_abs) / manifest_name
 
@@ -766,38 +742,20 @@ class VFSProcessManager(object):
         """
         By default fuse won't create our mount folder, create it if it doesn't exist.
 
-        The directory is created/opened with the same no-untrusted-symlink discipline as
-        the permission pass, and the mode is set on the resulting descriptor. A mount
-        point under the job-writable session directory cannot be redirected through a
-        symbolic link to another location.
+        The directory and any missing parents are created with the no-untrusted-symlink
+        walk, and the mode of a new mount point is set through its descriptor, so a link
+        planted in the job-writable session directory cannot redirect either step.
+
+        :param os_user: the job user whose symbolic links are untrusted. When it is None
+            and this process runs as root, a link is followed only in a directory that root
+            owns and that no group, other or ACL entry can write.
+        :param os_group: the job user's group.
         """
-        if sys.platform == "win32":
-            raise EnvironmentError("The VFS is only supported on POSIX systems.")
-        if os_user is None:
-            try:
-                import pwd
-
-                os_user = pwd.getpwuid(os.geteuid()).pw_name
-            except (ImportError, KeyError):
-                os_user = ""
-        if os_group is None:
-            try:
-                import grp
-
-                os_group = grp.getgrgid(os.getegid()).gr_name
-            except (ImportError, KeyError):
-                os_group = ""
-
         log.info(f"Creating mount point at {mount_point}")
-        mount_point_fd, created = _open_directory_no_untrusted_symlinks(
-            os.fspath(mount_point), os_user, os_group, create=True
-        )
-        try:
-            if created:
-                log.info(f"Modifying permissions of mount point at {mount_point}")
-                os.fchmod(mount_point_fd, 0o777)
-        finally:
-            os.close(mount_point_fd)
+        if _ensure_directory_no_untrusted_symlinks(
+            os.fspath(mount_point), os_user, os_group, mode_if_created=0o777
+        ):
+            log.info(f"Set the permissions of the new mount point at {mount_point}")
 
     @classmethod
     def get_cwd(cls) -> Union[os.PathLike, str]:
@@ -837,42 +795,23 @@ class VFSProcessManager(object):
             log.error(f"Manifest not found at {self._manifest_path}")
             return
         if self._os_group is not None:
-            if sys.platform == "win32":
-                raise EnvironmentError("The VFS is only supported on POSIX systems.")
             gid = _resolve_gid_for_group(self._os_group)
-            manifest_dir = os.path.dirname(self._manifest_path) or "."
-            manifest_name = os.path.basename(self._manifest_path)
+            manifest_dir, manifest_name = os.path.split(os.path.abspath(self._manifest_path))
             try:
-                # Open the manifest's parent directory with the same no-untrusted-symlink
-                # discipline as the permission pass, then open the manifest itself without
-                # following a symlink. This keeps a swapped directory or manifest from
-                # redirecting the root ownership/mode change onto another file.
+                # The manifest's directory is in the job-writable session directory, so it
+                # is opened with the no-untrusted-symlink walk and the manifest is changed
+                # through its own descriptor.
                 parent_fd, _ = _open_directory_no_untrusted_symlinks(
                     manifest_dir, self._os_user, self._os_group
                 )
                 try:
-                    open_flags = (
-                        os.O_RDONLY
-                        | os.O_NOFOLLOW
-                        | getattr(os, "O_CLOEXEC", 0)
-                        | getattr(os, "O_NONBLOCK", 0)
+                    _set_group_and_mode_at(
+                        parent_fd,
+                        manifest_name,
+                        gid,
+                        DEADLINE_MANIFEST_GROUP_READ_PERMS,
+                        "The VFS manifest",
                     )
-                    manifest_fd = os.open(manifest_name, open_flags, dir_fd=parent_fd)
-                    try:
-                        manifest_stat = os.fstat(manifest_fd)
-                        if not stat.S_ISREG(manifest_stat.st_mode):
-                            raise PathOutsideDirectoryError(
-                                f"Manifest path is not a regular file: {self._manifest_path}"
-                            )
-                        if manifest_stat.st_nlink > 1:
-                            raise PathOutsideDirectoryError(
-                                "Manifest file has multiple hard links and cannot be "
-                                f"safely permissioned: {self._manifest_path}"
-                            )
-                        os.fchown(manifest_fd, -1, gid)
-                        os.fchmod(manifest_fd, DEADLINE_MANIFEST_GROUP_READ_PERMS)
-                    finally:
-                        os.close(manifest_fd)
                 finally:
                     os.close(parent_fd)
             except OSError as e:
