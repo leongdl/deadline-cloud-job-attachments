@@ -155,6 +155,22 @@ class TestRootWriteDoesNotFollowLinks:
         assert decode_manifest(written.read_text()) == manifest
         assert stat.S_IMODE(os.stat(written).st_mode) == stat.S_IRUSR | stat.S_IWUSR
 
+    def test_a_link_at_the_name_passes_on_no_mode(self, tmp_path, manifest, root_agent):
+        """Neither the link's own mode nor its target's mode is copied."""
+        session_dir = _session(tmp_path)
+        victim = _victim(tmp_path)
+        (session_dir / "manifests").mkdir()
+        (session_dir / "manifests" / MANIFEST_NAME).symlink_to(victim)
+        old_umask = os.umask(0o022)
+        try:
+            written = _write(session_dir, manifest)
+        finally:
+            os.umask(old_umask)
+
+        assert stat.S_IMODE(os.lstat(written).st_mode) == (
+            stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
+        )
+
     def test_the_umask_sets_the_mode_as_for_open(self, tmp_path, manifest, root_agent):
         session_dir = _session(tmp_path)
         old_umask = os.umask(0o022)

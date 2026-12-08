@@ -430,8 +430,8 @@ def _use_secure_download_writes(os_user: Optional[str], os_group: Optional[str])
 
     That path keeps a less privileged job user from redirecting this process's writes
     through a symbolic link, so it is used only across a privilege boundary (see
-    ``_has_privilege_boundary``). Callers without one keep the path-based writes, which
-    also work on file systems without hard links or stable inode numbers (exFAT, FAT32).
+    ``_has_privilege_boundary``). Callers without one keep the path-based writes. Tests
+    patch this function to choose a branch.
     """
     return _has_privilege_boundary(os_user, os_group)
 
@@ -533,10 +533,10 @@ def download_file(
     directory with owner uid 0 that no group, other or ACL entry can write. A process
     that runs as the job user writes by path, as before.
 
-
     Returns a tuple of (size in bytes, filename) of the downloaded file.
     - The file size of 0 means that this file comes from a manifest version that does not provide file sizes.
     - The filename of None indicates that this file has been skipped or has not been downloaded.
+
     Raises:
         PathOutsideDirectoryError: on the descriptor-relative branch, if the path has a
             ``..`` component, passes through a link the job user could have planted, or

@@ -167,10 +167,12 @@ class VFSProcessManager(object):
     @staticmethod
     def _read_pid_file_lines(file) -> List[str]:
         """
-        Read the pid file's lines, refusing more than _MAX_PID_FILE_BYTES.
+        Read the pid file's lines from a binary file object, refusing more than
+        _MAX_PID_FILE_BYTES.
 
         The size is checked at open time, but the job can append after that, so the
-        read itself is bounded too.
+        read itself is bounded too, in bytes. Raises UnicodeDecodeError for text that is
+        not UTF-8.
         """
         content = file.read(_MAX_PID_FILE_BYTES + 1)
         if len(content) > _MAX_PID_FILE_BYTES:
@@ -178,7 +180,7 @@ class VFSProcessManager(object):
                 f"VFS pid file is larger than {_MAX_PID_FILE_BYTES} bytes: "
                 f"{DEADLINE_VFS_PID_FILE_NAME}"
             )
-        return content.splitlines()
+        return content.decode("utf-8").splitlines()
 
     @staticmethod
     def _parse_pid_line(line: str) -> Optional[Tuple[str, str, str]]:
@@ -208,26 +210,23 @@ class VFSProcessManager(object):
     def _is_mount_point_in_session(mount_point: str, session_dir: Path) -> bool:
         """
         Whether a pid-file mount point may be acted on: an absolute path strictly
-        below the session directory, before and after resolving links. Anything else in
-        the job-writable pid file is ignored, so it cannot direct the agent to unmount or
-        wait on other paths.
+        below the session directory. Anything else in the job-writable pid file is
+        ignored, so it cannot direct the agent to unmount or wait on other paths.
         """
         if not mount_point or not os.path.isabs(mount_point):
             return False
-        # Check the path as written and as resolved: findmnt and fusermount3 follow
-        # links, so a link in the session directory must not lead them elsewhere.
-        for session_path, mount_path in (
-            (os.path.abspath(os.fspath(session_dir)), os.path.abspath(mount_point)),
-            (os.path.realpath(os.fspath(session_dir)), os.path.realpath(mount_point)),
-        ):
-            if mount_path == session_path:
-                return False
-            try:
-                if os.path.commonpath([session_path, mount_path]) != session_path:
-                    return False
-            except ValueError:
-                return False
-        return True
+        # The check is on the text of the path only. Resolving links here would stat a
+        # path below a FUSE mount in this process, which blocks with no time limit when
+        # the job stops its FUSE server. findmnt runs with a timeout and fusermount3 runs
+        # as the job user, so a link at the path gains the job nothing.
+        session_abs = os.path.abspath(os.fspath(session_dir))
+        mount_abs = os.path.abspath(mount_point)
+        if mount_abs == session_abs:
+            return False
+        try:
+            return os.path.commonpath([session_abs, mount_abs]) == session_abs
+        except ValueError:
+            return False
 
     @classmethod
     def _session_pid_entries(
@@ -289,7 +288,7 @@ class VFSProcessManager(object):
             log.warning(f"Refusing to read VFS pid file at {pid_path}: {e}")
             return None
         try:
-            with os.fdopen(pid_fd, "r") as file:
+            with os.fdopen(pid_fd, "rb") as file:
                 return cls._read_pid_file_lines(file)
         except (OSError, _PathOutsideDirectoryError, UnicodeDecodeError) as e:
             log.warning(f"Refusing to read VFS pid file at {pid_path}: {e}")
@@ -311,6 +310,8 @@ class VFSProcessManager(object):
             mounts = cls._started_mounts.get(key, [])
             if mount_point in mounts:
                 mounts.remove(mount_point)
+            if not mounts:
+                cls._started_mounts.pop(key, None)
 
     @classmethod
     def _take_started_mounts(cls, session_dir: Path) -> List[str]:
@@ -322,6 +323,12 @@ class VFSProcessManager(object):
     def kill_all_processes(cls, session_dir: Path, os_user: str) -> None:
         """
         Kill all existing VFS processes when outputs have been uploaded.
+
+        The mounts this process started are shut down first, from an in-memory record,
+        each with at least one attempt. The mounts listed in the job-writable pid file
+        follow, within _MAX_TOTAL_SHUTDOWN_WAIT_SECONDS in total; any left when that is
+        spent are not shut down. The pid file is then removed.
+
         :param session_dir: tmp directory for session
         :param os_user: the user running the job.
         """
@@ -329,17 +336,24 @@ class VFSProcessManager(object):
         if _sys.platform == "win32":
             log.warning("The VFS is not supported on Windows; there are no VFS processes.")
             return
+        # Mounts this process started are known without the job-writable pid file, so
+        # they are shut down even when that file or the session directory is unusable,
+        # and the job cannot crowd them out. The pid file adds the mounts started
+        # elsewhere.
+        own_mounts = cls._take_started_mounts(session_dir)
+        session_fd: Optional[int] = None
         try:
             session_fd = cls._open_session_dir(session_dir, os_user)
         except FileNotFoundError:
             log.warning(f"VFS session directory not found at {session_dir}")
-            return
+        except (OSError, _PathOutsideDirectoryError) as e:
+            log.warning(f"Refusing to open the VFS session directory {session_dir}: {e}")
         try:
-            # Mounts this process started are known without the job-writable pid file,
-            # so they are shut down first, each with at least one attempt, and the job
-            # cannot crowd them out. The pid file adds the mounts started elsewhere.
-            own_mounts = cls._take_started_mounts(session_dir)
-            lines = cls._read_pid_file_at(session_fd, session_dir) or []
+            lines = (
+                cls._read_pid_file_at(session_fd, session_dir) or []
+                if session_fd is not None
+                else []
+            )
             file_mounts = [
                 entry[0]
                 for entry in cls._session_pid_entries(lines, session_dir)
@@ -371,15 +385,17 @@ class VFSProcessManager(object):
                     log.warning(f"Failed to shut down VFS mount at {mount_point}: {e}")
             # Unlink the directory entry itself, never the target of a symlink. An unsafe
             # entry the reader refused is removed the same way.
-            try:
-                os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
-            except FileNotFoundError:
-                # Already removed, which is the state this step wants.
-                pass
-            except OSError as e:
-                log.warning(f"Could not remove the VFS pid file in {session_dir}: {e}")
+            if session_fd is not None:
+                try:
+                    os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
+                except FileNotFoundError:
+                    # Already removed, which is the state this step wants.
+                    pass
+                except OSError as e:
+                    log.warning(f"Could not remove the VFS pid file in {session_dir}: {e}")
         finally:
-            os.close(session_fd)
+            if session_fd is not None:
+                os.close(session_fd)
 
     @classmethod
     def get_shutdown_args(cls, mount_path: str, os_user: str):
@@ -461,7 +477,7 @@ class VFSProcessManager(object):
                     f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
                 )
                 return False
-            with os.fdopen(pid_fd, "r+") as file:
+            with os.fdopen(pid_fd, "r+b") as file:
                 try:
                     lines = cls._read_pid_file_lines(file)
                 except (_PathOutsideDirectoryError, UnicodeDecodeError) as e:
@@ -477,7 +493,7 @@ class VFSProcessManager(object):
                     if not mount_point_found and entry[0] == mount_point:
                         mount_point_found = True
                         continue
-                    file.write(":".join(entry) + "\n")
+                    file.write((":".join(entry) + "\n").encode("utf-8"))
         finally:
             os.close(session_fd)
 
@@ -957,17 +973,21 @@ class VFSProcessManager(object):
         session_fd = self._open_session_dir(session_dir, self._os_user, self._os_group)
         try:
             pid_fd = self._open_pid_file_at(session_fd, os.O_RDWR | os.O_CREAT)
-            with os.fdopen(pid_fd, "r+") as file:
+            with os.fdopen(pid_fd, "r+b") as file:
                 lines = self._read_pid_file_lines(file)
                 file.seek(0)
                 file.truncate()
-                file.write(f"{self._mount_point}:{self._vfs_proc.pid}:{self._manifest_path}\n")
+                file.write(
+                    f"{self._mount_point}:{self._vfs_proc.pid}:{self._manifest_path}\n".encode(
+                        "utf-8"
+                    )
+                )
                 for entry in self._session_pid_entries(lines, session_dir):
                     entry_mount_point, entry_pid, _ = entry
                     if os.fspath(self._mount_point) == entry_mount_point:
                         log.warning(f"Pid {entry_pid} entry not removed at {entry_mount_point}")
                         continue
-                    file.write(":".join(entry) + "\n")
+                    file.write((":".join(entry) + "\n").encode("utf-8"))
         finally:
             os.close(session_fd)
         VFSProcessManager._remember_started_mount(session_dir, os.fspath(self._mount_point))

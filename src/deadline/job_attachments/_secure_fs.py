@@ -946,9 +946,10 @@ class _SecureDownloadTarget:
       the next copy name. On a file system without hard links, an exclusive create
       reserves the final name instead and the temporary entry is renamed over it.
 
-    The object owns the directory descriptor, the file object, and a duplicate file
-    descriptor used for the timestamp update and the identity checks. ``commit`` or
-    ``abort`` releases them.
+    The object owns the directory descriptor, the file object, a duplicate file
+    descriptor used for the timestamp update and the identity checks, and, while a
+    reservation is held, the reservation's descriptor. ``commit`` or ``abort`` releases
+    them.
     """
 
     def __init__(

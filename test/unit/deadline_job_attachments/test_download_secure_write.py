@@ -8,9 +8,9 @@ user who races a symbolic link into the path could otherwise redirect a root wri
 truncation, or timestamp update onto a file outside the download tree.
 
 The descriptor-relative path runs only when the process has a privilege boundary
-against the job user (``download._use_secure_download_writes``). The suite runs as an
-ordinary user, so an autouse fixture models the boundary; ``TestSecureWriteGate`` tests
-the decision itself.
+against the job user (``download._use_secure_download_writes``). An autouse fixture
+models that boundary so the tests do not depend on the user that runs them;
+``TestSecureWriteGate`` tests the decision itself.
 """
 
 from __future__ import annotations
@@ -1369,6 +1369,21 @@ class TestFileSystemsWithoutHardLinksOrStableInodes:
         assert written.read_bytes() == PAYLOAD
         assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
         assert os.stat(written).st_mtime == MANIFEST_MTIME_US / 1_000_000
+
+    @pytest.mark.parametrize(
+        "resolution", [FileConflictResolution.SKIP, FileConflictResolution.CREATE_COPY]
+    )
+    def test_publish_without_hard_links_leaks_no_descriptor(
+        self, tmp_path, monkeypatch, resolution
+    ):
+        _without_hard_links(monkeypatch)
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        before = _open_descriptor_count()
+
+        _run_download_file(download_dir, "frame.txt", _FakeTransferManager(), resolution)
+
+        assert _open_descriptor_count() == before
 
     def test_create_copy_without_hard_links_publishes_the_next_name(self, tmp_path, monkeypatch):
         _without_hard_links(monkeypatch)

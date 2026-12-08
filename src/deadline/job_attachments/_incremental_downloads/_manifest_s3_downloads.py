@@ -263,9 +263,9 @@ def _download_manifest_and_make_paths_absolute(
     new_manifest_paths = []
     source_root = source_os_path.normcase(source_os_path.normpath(root_path))
     destination_os_path = _destination_os_path()
-    # A POSIX file name may contain "\\" or ":", which a Windows destination reads as a
-    # separator or a drive, so after mapping it could leave the mapped root (for example
-    # "a\\..\\..\\x" is one POSIX component but three Windows ones). The source-format
+    # A POSIX file name may contain a backslash or ":", which a Windows destination reads
+    # as a separator or a drive, so after mapping it could leave the mapped root (for
+    # example a\..\..\x is one POSIX component but three Windows ones). The source-format
     # containment check cannot see that, so such paths are not mapped.
     reject_windows_specials = (
         path_mapping_rule_applier is not None

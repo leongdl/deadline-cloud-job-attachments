@@ -1860,22 +1860,114 @@ class TestVfsSubprocessTimeouts:
         assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).is_symlink()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
-    def test_pid_file_entry_that_resolves_outside_the_session_is_ignored(self, tmp_path: Path):
-        """findmnt and fusermount3 follow links, so the resolved path must stay inside."""
+    def test_pid_file_mount_points_are_not_resolved_in_this_process(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """
+        Resolving a job-controlled path stats it in the agent process, which blocks with
+        no time limit below a FUSE mount whose server the job stopped. Only findmnt and
+        fusermount3, which run with time limits, may look at the paths.
+        """
         session_dir = tmp_path / "session"
         session_dir.mkdir()
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        (session_dir / "link").symlink_to(outside, target_is_directory=True)
-        inside = str(session_dir / "inside")
-        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(
-            f"{session_dir / 'link'}:1:x\n{session_dir / 'link' / 'sub'}:2:x\n{inside}:3:x\n"
-        )
+        mount = str(session_dir / "mnt")
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{mount}:1:x\n")
+
+        def no_resolve(path, *args, **kwargs):
+            raise AssertionError(f"resolved a job-controlled path in process: {path}")
+
+        monkeypatch.setattr(os.path, "realpath", no_resolve)
+        with (
+            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "is_mount", return_value=True),
+        ):
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+            (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{mount}:1:x\n")
+            assert VFSProcessManager.kill_process_at_mount(session_dir, mount, "test-user")
+
+        assert [c.args[0] for c in mock_shutdown.call_args_list] == [mount, mount]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_kill_all_processes_shuts_down_its_own_mounts_without_a_session_directory(
+        self, tmp_path: Path
+    ):
+        session_dir = tmp_path / "gone"
+        own_mount = str(session_dir / "own")
+        VFSProcessManager._remember_started_mount(session_dir, own_mount)
 
         with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
-        assert [c.args[0] for c in mock_shutdown.call_args_list] == [inside]
+        assert [c.args[0] for c in mock_shutdown.call_args_list] == [own_mount]
+        assert VFSProcessManager._take_started_mounts(session_dir) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_every_own_mount_is_tried_and_none_twice(self, tmp_path: Path):
+        """
+        Each mount this process started gets an attempt even after the budget is spent,
+        with a wait that is never negative, and one listed in the pid file too is not
+        shut down twice.
+        """
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        first, second = str(session_dir / "own1"), str(session_dir / "own2")
+        # The spelling with a trailing slash names the same session directory.
+        VFSProcessManager._remember_started_mount(session_dir, first)
+        VFSProcessManager._remember_started_mount(Path(f"{session_dir}/"), second)
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(
+            f"{second}:2:x\n{session_dir / 'other'}:3:x\n"
+        )
+        clock = {"now": 1000.0}
+
+        def slow_shutdown(mount, user, session, mount_wait_seconds):
+            clock["now"] += mount_wait_seconds + 5
+            return False
+
+        with (
+            patch(
+                f"{deadline.__package__}.job_attachments.vfs.time.monotonic",
+                side_effect=lambda: clock["now"],
+            ),
+            patch.object(
+                VFSProcessManager, "shutdown_libfuse_mount", side_effect=slow_shutdown
+            ) as mock_shutdown,
+        ):
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+
+        assert [c.args[0] for c in mock_shutdown.call_args_list] == [first, second]
+        assert [c.kwargs["mount_wait_seconds"] for c in mock_shutdown.call_args_list] == [
+            vfs_module._MAX_TOTAL_SHUTDOWN_WAIT_SECONDS,
+            0,
+        ]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_kill_process_at_mount_forgets_the_mount(self, tmp_path: Path):
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        mount = str(session_dir / "own")
+        VFSProcessManager._remember_started_mount(session_dir, mount)
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{mount}:1:x\n")
+
+        with (
+            patch.object(VFSProcessManager, "is_mount", return_value=True),
+            patch.object(VFSProcessManager, "shutdown_libfuse_mount"),
+        ):
+            assert VFSProcessManager.kill_process_at_mount(session_dir, mount, "test-user")
+
+        assert os.path.abspath(session_dir) not in VFSProcessManager._started_mounts
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_pid_file_size_limit_counts_bytes(self, tmp_path: Path):
+        """Two-byte UTF-8 characters must not let twice the limit through."""
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        text = "\u00e9" * (vfs_module._MAX_PID_FILE_BYTES // 2 + 1)
+        assert len(text) <= vfs_module._MAX_PID_FILE_BYTES < len(text.encode("utf-8"))
+        with open(tmp_path / "growing", "wb") as growing:
+            growing.write(text.encode("utf-8"))
+        with open(tmp_path / "growing", "rb") as file:
+            with pytest.raises(PathOutsideDirectoryError, match="larger than"):
+                VFSProcessManager._read_pid_file_lines(file)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
     def test_kill_all_processes_returns_on_windows(self, tmp_path: Path, monkeypatch):
