@@ -374,7 +374,7 @@ class VFSProcessManager(object):
                     )
                     break
                 try:
-                    cls.shutdown_libfuse_mount(
+                    cls._shutdown_libfuse_mount(
                         mount_point,
                         os_user,
                         session_dir,
@@ -411,7 +411,16 @@ class VFSProcessManager(object):
         return [_find_sudo(), "-u", os_user, fusermount3_path, "-u", mount_path]
 
     @classmethod
-    def shutdown_libfuse_mount(
+    def shutdown_libfuse_mount(cls, mount_path: str, os_user: str, session_dir: Path) -> bool:
+        """
+        Shut down the mount at the provided path using the fusermount3 unmount option
+        as the provided user. Returns whether the mount is gone, waiting up to 60 seconds.
+        :param mount_path: path to mounted folder
+        """
+        return cls._shutdown_libfuse_mount(mount_path, os_user, session_dir)
+
+    @classmethod
+    def _shutdown_libfuse_mount(
         cls, mount_path: str, os_user: str, session_dir: Path, mount_wait_seconds: int = 60
     ) -> bool:
         """
@@ -455,7 +464,7 @@ class VFSProcessManager(object):
         if not cls._is_mount_point_in_session(mount_point, session_dir):
             log.warning(f"{mount_point} is not below the session directory {session_dir}")
             return False
-        if not cls.is_mount(mount_point, timeout_result=True):
+        if not cls._is_mount(mount_point, timeout_result=True):
             log.info(f"{mount_point} is not a mount, returning")
             return False
         log.info(f"Terminating deadline_vfs processes at {mount_point}.")
@@ -501,11 +510,24 @@ class VFSProcessManager(object):
             # The pid file has already been rewritten without this entry; shut the
             # mount down after the descriptor is released.
             cls._forget_started_mount(session_dir, mount_point)
-            cls.shutdown_libfuse_mount(mount_point, os_user, session_dir)
+            cls._shutdown_libfuse_mount(mount_point, os_user, session_dir)
         return mount_point_found
 
     @classmethod
-    def get_manifest_path_for_mount(
+    def get_manifest_path_for_mount(cls, session_dir: Path, mount_point: str) -> Optional[Path]:
+        """
+        Given a mount_point this searches the pid file for the associated manifest path.
+
+        :param session_dir: tmp directory for session
+        :param mount_point: local directory associated with the desired manifest
+
+        :returns: Path to the manifest file for mount if there is one. Only a regular file
+            directly in the session's VFS manifest directory is returned.
+        """
+        return cls._get_manifest_path_for_mount(session_dir, mount_point)
+
+    @classmethod
+    def _get_manifest_path_for_mount(
         cls,
         session_dir: Path,
         mount_point: str,
@@ -577,7 +599,15 @@ class VFSProcessManager(object):
         return None
 
     @classmethod
-    def is_mount(cls, path, timeout_result: bool = False) -> bool:
+    def is_mount(cls, path) -> bool:
+        """
+        os.path.ismount returns false for libfuse mounts owned by "other users",
+        use findmnt instead. A findmnt that does not finish in time counts as not mounted.
+        """
+        return cls._is_mount(path)
+
+    @classmethod
+    def _is_mount(cls, path, timeout_result: bool = False) -> bool:
         """
         os.path.ismount returns false for libfuse mounts owned by "other users",
         use findmnt instead
@@ -616,7 +646,7 @@ class VFSProcessManager(object):
         wait_deadline = time.monotonic() + mount_wait_seconds
         while wait_seconds >= 0:
             # A findmnt timeout never counts as reaching the expected state.
-            if cls.is_mount(mount_path, timeout_result=not expected) == expected:
+            if cls._is_mount(mount_path, timeout_result=not expected) == expected:
                 log.info(f"is_mount on {mount_path} returns {expected}, returning")
                 return True
             wait_seconds -= 1
@@ -793,7 +823,16 @@ class VFSProcessManager(object):
         return os.path.join(self._mount_point, relative_file_name)
 
     @classmethod
-    def create_mount_point(
+    def create_mount_point(cls, mount_point: Union[os.PathLike, str]) -> None:
+        """
+        By default fuse won't create our mount folder, create it if it doesn't exist.
+        When this process runs as root, a symbolic link in the path is followed only in a
+        directory with owner uid 0 that no group, other or ACL entry can write.
+        """
+        cls._create_mount_point(mount_point)
+
+    @classmethod
+    def _create_mount_point(
         cls,
         mount_point: Union[os.PathLike, str],
         os_user: Optional[str] = None,
@@ -895,14 +934,14 @@ class VFSProcessManager(object):
         self._run_path = session_dir
         log.info(f"Using run_path {self._run_path}")
         log.info(f"Using mount_point {self._mount_point}")
-        if VFSProcessManager.is_mount(self._mount_point, timeout_result=True):
+        if VFSProcessManager._is_mount(self._mount_point, timeout_result=True):
             # A second VFS on a live mount would stack over the first one.
             raise VFSFailedToMountError(
                 f"Refusing to start a VFS at {self._mount_point}: a file system is already "
                 "mounted there."
             )
         self.set_manifest_owner()
-        VFSProcessManager.create_mount_point(self._mount_point, self._os_user, self._os_group)
+        VFSProcessManager._create_mount_point(self._mount_point, self._os_user, self._os_group)
         start_command = self.build_launch_command(self._mount_point)
         launch_env = self.get_launch_environ()
         log.info(f"Launching VFS with command {start_command}")
@@ -952,7 +991,7 @@ class VFSProcessManager(object):
             # is shut down before the error is raised.
             log.error(f"Failed to record the VFS at {self._mount_point}; shutting it down")
             try:
-                VFSProcessManager.shutdown_libfuse_mount(
+                VFSProcessManager._shutdown_libfuse_mount(
                     os.fspath(self._mount_point), self._os_user, session_dir
                 )
             except Exception as e:

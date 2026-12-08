@@ -629,7 +629,7 @@ class TestVFSProcessmanager:
 
         # start() refuses to launch over an existing mount, so is_mount reports none.
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=False),
+            patch.object(VFSProcessManager, "_is_mount", return_value=False),
             patch(
                 f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.find_vfs",
                 return_value="/test/directory/path",
@@ -757,7 +757,7 @@ class TestVFSProcessmanager:
                 return_value=os.environ,
             ),
             patch(
-                f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.is_mount",
+                f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager._is_mount",
                 # A mount point is mounted once its VFS has been launched, so start()'s
                 # check against launching over an existing mount passes for each start.
                 side_effect=lambda path, timeout_result=False: any(
@@ -772,10 +772,10 @@ class TestVFSProcessmanager:
             process_manager1.start(tmp_path)
 
             # Verify only the first processes' pid is written
-            assert VFSProcessManager.get_manifest_path_for_mount(
+            assert VFSProcessManager._get_manifest_path_for_mount(
                 session_dir=tmp_path, mount_point=local_root1
             ) == Path(manifest_path1)
-            assert not VFSProcessManager.get_manifest_path_for_mount(
+            assert not VFSProcessManager._get_manifest_path_for_mount(
                 session_dir=tmp_path, mount_point=local_root2
             )
 
@@ -784,10 +784,10 @@ class TestVFSProcessmanager:
             process_manager2.start(tmp_path)
 
             # Verify both pids are written
-            assert VFSProcessManager.get_manifest_path_for_mount(
+            assert VFSProcessManager._get_manifest_path_for_mount(
                 session_dir=tmp_path, mount_point=local_root1
             ) == Path(manifest_path1)
-            assert VFSProcessManager.get_manifest_path_for_mount(
+            assert VFSProcessManager._get_manifest_path_for_mount(
                 session_dir=tmp_path, mount_point=local_root2
             ) == Path(manifest_path2)
 
@@ -800,10 +800,10 @@ class TestVFSProcessmanager:
                 check=True,
                 timeout=vfs_module._FUSERMOUNT_TIMEOUT_SECONDS,
             )
-            assert not VFSProcessManager.get_manifest_path_for_mount(
+            assert not VFSProcessManager._get_manifest_path_for_mount(
                 session_dir=tmp_path, mount_point=local_root1
             )
-            assert VFSProcessManager.get_manifest_path_for_mount(
+            assert VFSProcessManager._get_manifest_path_for_mount(
                 session_dir=tmp_path, mount_point=local_root2
             ) == Path(manifest_path2)
 
@@ -891,7 +891,7 @@ class TestVFSProcessmanager:
                 return_value=os.environ,
             ),
             patch(
-                f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.is_mount",
+                f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager._is_mount",
                 # Not mounted before start(), mounted afterwards.
                 side_effect=itertools.chain([False], itertools.repeat(True)),
             ),
@@ -962,7 +962,7 @@ def test_launch_environment_has_expected_settings(
 
 def test_wait_for_mount_timeout_returns_false(tmp_path: Path):
     with (
-        patch.object(VFSProcessManager, "is_mount", return_value=False),
+        patch.object(VFSProcessManager, "_is_mount", return_value=False),
         patch.object(VFSProcessManager, "print_log_end") as mock_print_log_end,
     ):
         assert not VFSProcessManager.wait_for_mount(
@@ -1006,7 +1006,7 @@ def test_vfs_launched_in_session_folder(
 
     with (
         # start() refuses to launch over an existing mount.
-        patch.object(VFSProcessManager, "is_mount", return_value=False),
+        patch.object(VFSProcessManager, "_is_mount", return_value=False),
         patch(
             f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.find_vfs",
             return_value="/test/directory/path",
@@ -1069,7 +1069,7 @@ def test_vfs_has_expected_logs_folder(
 
     with (
         # start() refuses to launch over an existing mount.
-        patch.object(VFSProcessManager, "is_mount", return_value=False),
+        patch.object(VFSProcessManager, "_is_mount", return_value=False),
         patch(
             f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.find_vfs",
             return_value="/test/directory/path",
@@ -1184,9 +1184,9 @@ class TestVfsPidFileSecurity:
         VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
         # The unsafe directory entry is removed; the link target is untouched.
         assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mnt") is None
+        assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mnt") is None
         with patch(
-            f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.is_mount",
+            f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager._is_mount",
             return_value=True,
         ):
             assert (
@@ -1213,9 +1213,9 @@ class TestVfsPidFileSecurity:
         signal.setitimer(signal.ITIMER_REAL, 3)
         try:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
-            assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mnt") is None
+            assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mnt") is None
             with patch(
-                f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager.is_mount",
+                f"{deadline.__package__}.job_attachments.vfs.VFSProcessManager._is_mount",
                 return_value=True,
             ):
                 assert (
@@ -1243,18 +1243,18 @@ class TestVfsPidFileSecurity:
         )
         # start() refuses to launch over an existing mount, so is_mount reports none.
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=False),
+            patch.object(VFSProcessManager, "_is_mount", return_value=False),
             patch(
                 f"{deadline.__package__}.job_attachments.vfs._find_sudo",
                 return_value=TEST_SUDO_PATH,
             ),
             patch.object(VFSProcessManager, "set_manifest_owner"),
-            patch.object(VFSProcessManager, "create_mount_point"),
+            patch.object(VFSProcessManager, "_create_mount_point"),
             patch.object(VFSProcessManager, "find_vfs_launch_script", return_value="/bin/true"),
             patch.object(VFSProcessManager, "get_launch_environ", return_value={}),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen") as mock_popen,
             patch.object(VFSProcessManager, "wait_for_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
             mock_popen.return_value.pid = 12345
             with pytest.raises((OSError, PathOutsideDirectoryError)):
@@ -1273,30 +1273,32 @@ class TestVfsPidFileSecurity:
         pid_file = session_dir / DEADLINE_VFS_PID_FILE_NAME
 
         pid_file.write_text(f"/mount:123:{outside}\n")
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") is None
+        assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mount") is None
         # Even when a file with the same name is in the manifest directory.
         (manifest_dir / outside.name).write_text("{}")
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") is None
+        assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mount") is None
         (manifest_dir / outside.name).unlink()
 
         # A symlinked manifest inside the manifest directory is still refused.
         manifest_link = manifest_dir / "manifest.json"
         manifest_link.symlink_to(outside)
         pid_file.write_text(f"/mount:123:{manifest_link}\n")
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") is None
+        assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mount") is None
         assert outside.read_text() == "{}"
 
         # A hard-linked manifest is refused because it aliases another inode.
         manifest_link.unlink()
         os.link(outside, manifest_link)
         pid_file.write_text(f"/mount:123:{manifest_link}\n")
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") is None
+        assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mount") is None
 
         # A regular direct child is accepted.
         manifest_link.unlink()
         manifest_link.write_text("{}")
         pid_file.write_text(f"/mount:123:{manifest_link}\n")
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") == manifest_link
+        assert (
+            VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mount") == manifest_link
+        )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
@@ -1320,8 +1322,8 @@ class TestVfsPidFileRobustness:
             f"{mount_c}:333:/m/c.json\n"
         )
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
             assert VFSProcessManager.kill_process_at_mount(session_dir, mount_b, "test-user")
 
@@ -1333,8 +1335,8 @@ class TestVfsPidFileRobustness:
         pid_file = session_dir / DEADLINE_VFS_PID_FILE_NAME
         pid_file.write_text("/mnt/a:111:/m/a.json\n/mnt/b:222:/m/b.json\n")
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount"),
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount"),
         ):
             assert not VFSProcessManager.kill_process_at_mount(session_dir, "/mnt/x", "test-user")
 
@@ -1347,7 +1349,7 @@ class TestVfsPidFileRobustness:
         pid_file.write_text(f"{mount_a}:111:/m/a.json\n\nbroken\n{mount_b}:222:/m/b.json\n")
         with patch.object(
             VFSProcessManager,
-            "shutdown_libfuse_mount",
+            "_shutdown_libfuse_mount",
             side_effect=[RuntimeError("fusermount3 exploded"), True],
         ) as mock_shutdown:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
@@ -1367,7 +1369,7 @@ class TestVfsPidFileRobustness:
             ),
             patch.object(VFSProcessManager, "wait_for_mount", return_value=True) as mock_wait,
         ):
-            assert VFSProcessManager.shutdown_libfuse_mount("/mnt/a", "test-user", tmp_path)
+            assert VFSProcessManager._shutdown_libfuse_mount("/mnt/a", "test-user", tmp_path)
         mock_wait.assert_called_once_with("/mnt/a", tmp_path, mount_wait_seconds=60, expected=False)
 
     def test_get_manifest_path_skips_blank_and_malformed_lines(self, tmp_path: Path):
@@ -1379,13 +1381,13 @@ class TestVfsPidFileRobustness:
         (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(
             f"\n   \nonly:two\nnocolons\n/mount:123:{manifest}\n"
         )
-        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") == manifest
+        assert VFSProcessManager._get_manifest_path_for_mount(session_dir, "/mount") == manifest
 
     def test_missing_session_dir_is_handled_like_a_missing_pid_file(self, tmp_path: Path):
         missing = tmp_path / "no-such-session"
         VFSProcessManager.kill_all_processes(missing, os_user="test-user")
-        assert VFSProcessManager.get_manifest_path_for_mount(missing, "/mnt") is None
-        with patch.object(VFSProcessManager, "is_mount", return_value=True):
+        assert VFSProcessManager._get_manifest_path_for_mount(missing, "/mnt") is None
+        with patch.object(VFSProcessManager, "_is_mount", return_value=True):
             assert VFSProcessManager.kill_process_at_mount(missing, "/mnt", "test-user") is False
         assert not missing.exists()
 
@@ -1405,13 +1407,13 @@ class TestVfsPidFileRobustness:
         )
         # start() refuses to launch over an existing mount, so is_mount reports none.
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=False),
+            patch.object(VFSProcessManager, "_is_mount", return_value=False),
             patch(
                 f"{deadline.__package__}.job_attachments.vfs._find_sudo",
                 return_value=TEST_SUDO_PATH,
             ),
             patch.object(VFSProcessManager, "set_manifest_owner"),
-            patch.object(VFSProcessManager, "create_mount_point") as mock_create_mount_point,
+            patch.object(VFSProcessManager, "_create_mount_point") as mock_create_mount_point,
             patch.object(VFSProcessManager, "find_vfs_launch_script", return_value="/bin/true"),
             patch.object(VFSProcessManager, "get_launch_environ", return_value={}),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen") as mock_popen,
@@ -1443,7 +1445,7 @@ class TestVfsPidFileRound4:
     def test_is_mount_ends_option_parsing_before_the_path(self):
         with patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.run") as mock_run:
             mock_run.return_value.returncode = 1
-            assert not VFSProcessManager.is_mount("--poll")
+            assert not VFSProcessManager._is_mount("--poll")
         mock_run.assert_called_once_with(
             ["findmnt", "--", "--poll"], timeout=vfs_module._FINDMNT_TIMEOUT_SECONDS
         )
@@ -1455,7 +1457,7 @@ class TestVfsPidFileRound4:
         )
         with (
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.run") as mock_run,
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
@@ -1486,7 +1488,7 @@ class TestVfsPidFileRound4:
         lines = [f"{session_dir / f'm{i}'}:{i}:x" for i in range(100)]
         lines[1:1] = [lines[0]] * 10
         (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text("\n".join(lines) + "\n")
-        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+        with patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
         mounts = [c.args[0] for c in mock_shutdown.call_args_list]
@@ -1511,7 +1513,7 @@ class TestVfsPidFileRound4:
                 side_effect=lambda: clock["now"],
             ),
             patch.object(
-                VFSProcessManager, "shutdown_libfuse_mount", side_effect=slow_shutdown
+                VFSProcessManager, "_shutdown_libfuse_mount", side_effect=slow_shutdown
             ) as mock_shutdown,
         ):
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
@@ -1534,10 +1536,10 @@ class TestVfsPidFileRound4:
 
         make_sparse()
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
-            assert VFSProcessManager.get_manifest_path_for_mount(session_dir, mount) is None
+            assert VFSProcessManager._get_manifest_path_for_mount(session_dir, mount) is None
             assert not VFSProcessManager.kill_process_at_mount(session_dir, mount, "test-user")
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
         mock_shutdown.assert_not_called()
@@ -1552,14 +1554,14 @@ class TestVfsPidFileRound4:
             os_env_vars={},
         )
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=False),
+            patch.object(VFSProcessManager, "_is_mount", return_value=False),
             patch.object(VFSProcessManager, "set_manifest_owner"),
-            patch.object(VFSProcessManager, "create_mount_point"),
+            patch.object(VFSProcessManager, "_create_mount_point"),
             patch.object(VFSProcessManager, "find_vfs_launch_script", return_value="/bin/true"),
             patch.object(VFSProcessManager, "get_launch_environ", return_value={}),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen"),
             patch.object(VFSProcessManager, "wait_for_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
             with pytest.raises(PathOutsideDirectoryError, match="larger than"):
                 manager.start(session_dir)
@@ -1576,9 +1578,9 @@ class TestVfsPidFileRound4:
             os_env_vars={},
         )
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
             patch.object(VFSProcessManager, "set_manifest_owner") as mock_owner,
-            patch.object(VFSProcessManager, "create_mount_point"),
+            patch.object(VFSProcessManager, "_create_mount_point"),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen") as mock_popen,
         ):
             with pytest.raises(VFSFailedToMountError):
@@ -1606,8 +1608,8 @@ class TestVfsPidFileRound4:
         pid_file = session_dir / DEADLINE_VFS_PID_FILE_NAME
         pid_file.write_text(f"{mount}:12:/m/x.json\n{other}:13:/m/y.json\n")
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
             assert VFSProcessManager.kill_process_at_mount(session_dir, mount, "test-user")
 
@@ -1617,8 +1619,8 @@ class TestVfsPidFileRound4:
     def test_kill_process_at_mount_refuses_a_mount_point_outside_the_session(self, tmp_path: Path):
         session_dir = self._make_session(tmp_path)
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True) as mock_is_mount,
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_is_mount", return_value=True) as mock_is_mount,
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
         ):
             assert not VFSProcessManager.kill_process_at_mount(session_dir, "/", "test-user")
             assert not VFSProcessManager.kill_process_at_mount(
@@ -1635,8 +1637,8 @@ class TestHandleExistingVfsDoesNotStack:
 
     def test_raises_when_the_live_mount_has_no_manifest(self, tmp_path: Path):
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
-            patch.object(VFSProcessManager, "get_manifest_path_for_mount", return_value=None),
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_get_manifest_path_for_mount", return_value=None),
             patch.object(VFSProcessManager, "kill_process_at_mount") as mock_kill,
         ):
             with pytest.raises(VFSFailedToMountError):
@@ -1645,9 +1647,9 @@ class TestHandleExistingVfsDoesNotStack:
 
     def test_raises_when_the_live_mount_cannot_be_shut_down(self, tmp_path: Path):
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
             patch.object(
-                VFSProcessManager, "get_manifest_path_for_mount", return_value=tmp_path / "x"
+                VFSProcessManager, "_get_manifest_path_for_mount", return_value=tmp_path / "x"
             ),
             patch(f"{deadline.__package__}.job_attachments.download._read_manifest_file"),
             patch(
@@ -1662,9 +1664,9 @@ class TestHandleExistingVfsDoesNotStack:
     def test_returns_when_the_mount_went_away_on_its_own(self, tmp_path: Path):
         manifest = self._manifest()
         with (
-            patch.object(VFSProcessManager, "is_mount", side_effect=[True, False]),
+            patch.object(VFSProcessManager, "_is_mount", side_effect=[True, False]),
             patch.object(
-                VFSProcessManager, "get_manifest_path_for_mount", return_value=tmp_path / "x"
+                VFSProcessManager, "_get_manifest_path_for_mount", return_value=tmp_path / "x"
             ),
             patch(f"{deadline.__package__}.job_attachments.download._read_manifest_file"),
             patch(
@@ -1687,8 +1689,8 @@ class TestVfsSubprocessTimeouts:
             f"{deadline.__package__}.job_attachments.vfs.subprocess.run",
             side_effect=subprocess.TimeoutExpired(["findmnt"], vfs_module._FINDMNT_TIMEOUT_SECONDS),
         ) as mock_run:
-            assert VFSProcessManager.is_mount("/mnt/a") is False
-            assert VFSProcessManager.is_mount("/mnt/a", timeout_result=True) is True
+            assert VFSProcessManager._is_mount("/mnt/a") is False
+            assert VFSProcessManager._is_mount("/mnt/a", timeout_result=True) is True
         assert all(
             c.kwargs["timeout"] == vfs_module._FINDMNT_TIMEOUT_SECONDS
             for c in mock_run.call_args_list
@@ -1711,7 +1713,7 @@ class TestVfsSubprocessTimeouts:
                 ),
             ),
             patch.object(VFSProcessManager, "set_manifest_owner"),
-            patch.object(VFSProcessManager, "create_mount_point"),
+            patch.object(VFSProcessManager, "_create_mount_point"),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen") as mock_popen,
         ):
             with pytest.raises(VFSFailedToMountError):
@@ -1767,7 +1769,7 @@ class TestVfsSubprocessTimeouts:
             patch.object(VFSProcessManager, "wait_for_mount") as mock_wait,
         ):
             assert (
-                VFSProcessManager.shutdown_libfuse_mount("/mnt/a", "test-user", tmp_path) is False
+                VFSProcessManager._shutdown_libfuse_mount("/mnt/a", "test-user", tmp_path) is False
             )
         mock_run.assert_called_once_with(
             ["fusermount3"], check=True, timeout=vfs_module._FUSERMOUNT_TIMEOUT_SECONDS
@@ -1780,10 +1782,10 @@ class TestVfsSubprocessTimeouts:
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.run") as mock_run,
             patch.object(VFSProcessManager, "wait_for_mount", return_value=True),
         ):
-            VFSProcessManager.shutdown_libfuse_mount(
+            VFSProcessManager._shutdown_libfuse_mount(
                 "/mnt/a", "test-user", tmp_path, mount_wait_seconds=5
             )
-            VFSProcessManager.shutdown_libfuse_mount(
+            VFSProcessManager._shutdown_libfuse_mount(
                 "/mnt/a", "test-user", tmp_path, mount_wait_seconds=0
             )
         assert [c.kwargs["timeout"] for c in mock_run.call_args_list] == [5, 1]
@@ -1835,7 +1837,7 @@ class TestVfsSubprocessTimeouts:
                 side_effect=lambda: clock["now"],
             ),
             patch.object(
-                VFSProcessManager, "shutdown_libfuse_mount", side_effect=slow_shutdown
+                VFSProcessManager, "_shutdown_libfuse_mount", side_effect=slow_shutdown
             ) as mock_shutdown,
         ):
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
@@ -1853,7 +1855,7 @@ class TestVfsSubprocessTimeouts:
         # The job replaced the pid file with a link, which the reader refuses.
         (session_dir / DEADLINE_VFS_PID_FILE_NAME).symlink_to(tmp_path / "elsewhere")
 
-        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+        with patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
         assert [c.args[0] for c in mock_shutdown.call_args_list] == [own_mount]
@@ -1878,8 +1880,8 @@ class TestVfsSubprocessTimeouts:
 
         monkeypatch.setattr(os.path, "realpath", no_resolve)
         with (
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown,
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
         ):
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
             (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{mount}:1:x\n")
@@ -1895,7 +1897,7 @@ class TestVfsSubprocessTimeouts:
         own_mount = str(session_dir / "own")
         VFSProcessManager._remember_started_mount(session_dir, own_mount)
 
-        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+        with patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
         assert [c.args[0] for c in mock_shutdown.call_args_list] == [own_mount]
@@ -1929,7 +1931,7 @@ class TestVfsSubprocessTimeouts:
                 side_effect=lambda: clock["now"],
             ),
             patch.object(
-                VFSProcessManager, "shutdown_libfuse_mount", side_effect=slow_shutdown
+                VFSProcessManager, "_shutdown_libfuse_mount", side_effect=slow_shutdown
             ) as mock_shutdown,
         ):
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
@@ -1949,8 +1951,8 @@ class TestVfsSubprocessTimeouts:
         (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{mount}:1:x\n")
 
         with (
-            patch.object(VFSProcessManager, "is_mount", return_value=True),
-            patch.object(VFSProcessManager, "shutdown_libfuse_mount"),
+            patch.object(VFSProcessManager, "_is_mount", return_value=True),
+            patch.object(VFSProcessManager, "_shutdown_libfuse_mount"),
         ):
             assert VFSProcessManager.kill_process_at_mount(session_dir, mount, "test-user")
 
@@ -1976,7 +1978,7 @@ class TestVfsSubprocessTimeouts:
         (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{session_dir / 'm'}:1:x\n")
         monkeypatch.setattr(vfs_module._sys, "platform", "win32")
 
-        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+        with patch.object(VFSProcessManager, "_shutdown_libfuse_mount") as mock_shutdown:
             VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
 
         mock_shutdown.assert_not_called()
@@ -2019,3 +2021,31 @@ class TestVfsSubprocessTimeouts:
         overrun = vfs_module._FUSERMOUNT_TIMEOUT_SECONDS + vfs_module._FINDMNT_TIMEOUT_SECONDS
         assert clock["now"] - 1000.0 <= vfs_module._MAX_TOTAL_SHUTDOWN_WAIT_SECONDS + overrun
         assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()
+
+
+class TestPublicVFSSignaturesStayAsInMainline:
+    """The public methods keep their signatures and use the defaults of the private ones."""
+
+    def test_is_mount_counts_a_timeout_as_not_mounted(self):
+        with patch.object(VFSProcessManager, "_is_mount", return_value=False) as private:
+            assert VFSProcessManager.is_mount("/m") is False
+        private.assert_called_once_with("/m")
+
+    def test_create_mount_point_passes_no_job_identity(self):
+        with patch.object(VFSProcessManager, "_create_mount_point") as private:
+            VFSProcessManager.create_mount_point("/m")
+        private.assert_called_once_with("/m")
+
+    def test_get_manifest_path_for_mount_passes_no_job_identity(self, tmp_path):
+        with patch.object(
+            VFSProcessManager, "_get_manifest_path_for_mount", return_value=None
+        ) as private:
+            assert VFSProcessManager.get_manifest_path_for_mount(tmp_path, "/m") is None
+        private.assert_called_once_with(tmp_path, "/m")
+
+    def test_shutdown_libfuse_mount_uses_the_default_wait(self, tmp_path):
+        with patch.object(
+            VFSProcessManager, "_shutdown_libfuse_mount", return_value=True
+        ) as private:
+            assert VFSProcessManager.shutdown_libfuse_mount("/m", "job-user", tmp_path)
+        private.assert_called_once_with("/m", "job-user", tmp_path)

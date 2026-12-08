@@ -44,7 +44,6 @@ from deadline.job_attachments.asset_manifests import HashAlgorithm
 from deadline.job_attachments.asset_manifests.decode import decode_manifest
 from deadline.job_attachments.asset_manifests.v2023_03_03 import ManifestPath
 from deadline.job_attachments.download import (
-    download_file,
     download_files_from_manifests,
     mount_vfs_from_manifests,
 )
@@ -134,7 +133,7 @@ def _run_download_file(
         ),
         patch.object(download, "_ensure_paths_within_directory", ensure_then_race),
     ):
-        return download_file(
+        return download._download_file(
             file,
             HashAlgorithm.XXH128,
             str(download_dir),
@@ -502,7 +501,7 @@ def test_mount_vfs_rejects_a_merged_manifest_with_an_escaping_path(
     with (
         patch(f"{deadline.__package__}.job_attachments.download._set_fs_group"),
         patch(
-            f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
+            f"{deadline.__package__}.job_attachments.download._handle_existing_vfs",
             return_value=escaping,
         ),
         patch(
@@ -831,7 +830,7 @@ def test_download_files_parallel_forwards_the_job_identity(tmp_path):
         for name in ("a.txt", "b.txt")
     ]
     with patch.object(
-        download, "download_file", side_effect=lambda f, *a: (1, tmp_path / f.path)
+        download, "_download_file", side_effect=lambda f, *a: (1, tmp_path / f.path)
     ) as mock_download:
         downloaded = download._download_files_parallel(
             files,
@@ -943,7 +942,7 @@ file = ManifestPath(path="frame.txt", hash="a" * 32, size=16, mtime=1234000000)
 with patch.object(download, "get_s3_client"), patch.object(
     download, "get_s3_transfer_manager", return_value=KillingTransferManager()
 ), patch.object(download, "_use_secure_download_writes", return_value=True):
-    download.download_file(
+    download._download_file(
         file,
         HashAlgorithm.XXH128,
         sys.argv[1],
@@ -1617,3 +1616,25 @@ class TestFileSystemsWithoutHardLinksOrStableInodes:
 
         assert dest.read_bytes() == PAYLOAD
         assert [p.name for p in dest.parent.iterdir()] == ["frame.txt"]
+
+
+class TestPublicSignaturesStayAsInMainline:
+    """The public functions keep their signatures and run without a job identity."""
+
+    def test_download_file_passes_no_job_identity(self, tmp_path):
+        file = ManifestPath(path="f.txt", hash="a" * 32, size=1, mtime=1)
+        with patch.object(download, "_download_file", return_value=(1, None)) as private:
+            assert download.download_file(
+                file, HashAlgorithm.XXH128, str(tmp_path), Lock(), defaultdict(int), "b", None
+            ) == (1, None)
+
+        assert "os_user" not in private.call_args.kwargs
+        assert "os_group" not in private.call_args.kwargs
+        assert private.call_args.args[0] is file
+
+    def test_handle_existing_vfs_passes_no_job_group(self, tmp_path):
+        manifest = MagicMock()
+        with patch.object(download, "_handle_existing_vfs", return_value=manifest) as private:
+            assert download.handle_existing_vfs(manifest, tmp_path, "/m", "job-user") is manifest
+
+        private.assert_called_once_with(manifest, tmp_path, "/m", "job-user")

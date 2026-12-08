@@ -108,7 +108,7 @@ class TestVfsSymlinkSafety:
         mount_point.symlink_to(victim, target_is_directory=True)
 
         with pytest.raises(PathOutsideDirectoryError):
-            VFSProcessManager.create_mount_point(mount_point, os_user, os_group)
+            VFSProcessManager._create_mount_point(mount_point, os_user, os_group)
 
         assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o700
 
@@ -129,14 +129,14 @@ class TestVfsSymlinkSafety:
         (session_dir / "assetroot").symlink_to(victim, target_is_directory=True)
 
         with pytest.raises(PathOutsideDirectoryError):
-            VFSProcessManager.create_mount_point(session_dir / "assetroot" / "inner")
+            VFSProcessManager._create_mount_point(session_dir / "assetroot" / "inner")
 
         assert list(victim.iterdir()) == []
         assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o700
 
     def test_create_mount_point_still_creates_real_directory(self, tmp_path):
         mount_point = tmp_path / "assetroot"
-        VFSProcessManager.create_mount_point(mount_point)
+        VFSProcessManager._create_mount_point(mount_point)
         assert mount_point.is_dir()
         mode = stat.S_IMODE(os.lstat(mount_point).st_mode)
         assert mode & stat.S_IROTH

@@ -1,6 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 import os
+
+# Unused here since the permission pass stopped changing paths with shutil.chown, but
+# kept as a module attribute that callers may patch.
+import shutil  # noqa: F401
 from pathlib import Path
 import sys
 from dataclasses import dataclass

@@ -19,6 +19,10 @@ from fnmatch import fnmatch
 from itertools import chain
 from logging import Logger, LoggerAdapter, getLogger
 from pathlib import Path
+
+# Unused here since downloads stopped using it, but kept as a module attribute that
+# callers may patch.
+from tempfile import NamedTemporaryFile  # noqa: F401
 from typing import Any, BinaryIO as _BinaryIO, Callable, DefaultDict, List, Optional, Tuple, Union
 
 import boto3
@@ -517,6 +521,55 @@ def download_file(
     modified_time_override: Optional[float] = None,
     progress_tracker: Optional[ProgressTracker] = None,
     file_conflict_resolution: Optional[FileConflictResolution] = FileConflictResolution.CREATE_COPY,
+) -> Tuple[int, Optional[Path]]:
+    """
+    Downloads a file from the S3 bucket to the local directory. `modified_time_override` is ignored if the manifest
+    version used supports timestamps.
+
+    When this process runs as root, the file is created relative to a securely opened
+    parent directory and written through that descriptor. A symbolic link in the
+    destination's parent path is then followed only in a directory with owner uid 0 that
+    no group, other or ACL entry can write. A process that is not root writes by path, as
+    before.
+
+    Returns a tuple of (size in bytes, filename) of the downloaded file.
+    - The file size of 0 means that this file comes from a manifest version that does not provide file sizes.
+    - The filename of None indicates that this file has been skipped or has not been downloaded.
+
+    Raises:
+        PathOutsideDirectoryError: when this process runs as root, if the path has a
+            ``..`` component, passes through a link that is not trusted, or the temporary
+            download entry was replaced before it was published.
+    """
+    return _download_file(
+        file,
+        hash_algorithm,
+        local_download_dir,
+        collision_lock,
+        collision_file_dict,
+        s3_bucket,
+        cas_prefix,
+        s3_client=s3_client,
+        session=session,
+        modified_time_override=modified_time_override,
+        progress_tracker=progress_tracker,
+        file_conflict_resolution=file_conflict_resolution,
+    )
+
+
+def _download_file(
+    file: RelativeFilePath,
+    hash_algorithm: HashAlgorithm,
+    local_download_dir: str,
+    collision_lock: Lock,
+    collision_file_dict: DefaultDict[str, int],
+    s3_bucket: str,
+    cas_prefix: Optional[str],
+    s3_client: Optional[BaseClient] = None,
+    session: Optional[boto3.Session] = None,
+    modified_time_override: Optional[float] = None,
+    progress_tracker: Optional[ProgressTracker] = None,
+    file_conflict_resolution: Optional[FileConflictResolution] = FileConflictResolution.CREATE_COPY,
     os_user: Optional[str] = None,
     os_group: Optional[str] = None,
 ) -> Tuple[int, Optional[Path]]:
@@ -791,7 +844,7 @@ def _download_files_parallel(
     Returns a list of local paths of downloaded files.
 
     ``os_user``/``os_group`` identify the job user for the symlink-safe write path in
-    download_file.
+    _download_file.
     """
     downloaded_file_names: list[str] = []
     collision_lock: Lock = Lock()
@@ -800,7 +853,7 @@ def _download_files_parallel(
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_download_workers) as executor:
         futures = {
             executor.submit(
-                download_file,
+                _download_file,
                 file,
                 hash_algorithm,
                 local_download_dir,
@@ -1339,6 +1392,27 @@ def _read_manifest_file(  # pragma: posix-only
 
 
 def handle_existing_vfs(
+    manifest: BaseAssetManifest, session_dir: Path, mount_point: str, os_user: str
+) -> BaseAssetManifest:
+    """
+    Combines provided manifest with the input manifest of the running VFS at the
+    given mount_point if it exists. Then kills the running process at that mount so
+    it can be replaced
+
+    Args:
+        manifest: The manifest for the new inputs to be mounted
+        mount_point: The local directory where the manifest is to be mounted
+        os_user: the user running the job.
+    Returns:
+        BaseAssetManifest: A single manifest containing the merged paths or the original manifest
+    Raises:
+        VFSFailedToMountError: if a VFS is mounted at mount_point but its manifest cannot
+            be found or read safely, or if the running VFS cannot be shut down.
+    """
+    return _handle_existing_vfs(manifest, session_dir, mount_point, os_user)
+
+
+def _handle_existing_vfs(
     manifest: BaseAssetManifest,
     session_dir: Path,
     mount_point: str,
@@ -1362,10 +1436,10 @@ def handle_existing_vfs(
             cannot be found, or it cannot be shut down. Mounting again would stack a
             second VFS over it.
     """
-    if not VFSProcessManager.is_mount(mount_point, timeout_result=True):
+    if not VFSProcessManager._is_mount(mount_point, timeout_result=True):
         return manifest
 
-    input_manifest_path: Optional[Path] = VFSProcessManager.get_manifest_path_for_mount(
+    input_manifest_path: Optional[Path] = VFSProcessManager._get_manifest_path_for_mount(
         session_dir=session_dir,
         mount_point=mount_point,
         os_user=os_user,
@@ -1387,7 +1461,7 @@ def handle_existing_vfs(
     killed = VFSProcessManager.kill_process_at_mount(
         session_dir=session_dir, mount_point=mount_point, os_user=os_user
     )
-    if not killed and VFSProcessManager.is_mount(mount_point, timeout_result=True):
+    if not killed and VFSProcessManager._is_mount(mount_point, timeout_result=True):
         raise _VFSFailedToMountError(
             f"The existing VFS at {mount_point} could not be shut down, so it cannot be replaced."
         )
@@ -1465,7 +1539,7 @@ def mount_vfs_from_manifests(  # pragma: posix-only
             mount_point,
             [path.path for path in manifest.paths],  # type: ignore
         )
-        final_manifest: BaseAssetManifest = handle_existing_vfs(
+        final_manifest: BaseAssetManifest = _handle_existing_vfs(
             manifest=manifest,
             session_dir=session_dir,
             mount_point=mount_point,

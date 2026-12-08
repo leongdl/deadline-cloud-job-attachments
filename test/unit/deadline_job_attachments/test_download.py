@@ -2534,7 +2534,7 @@ def test_download_files_from_manifests(
 
     with (
         patch(
-            f"{deadline.__package__}.job_attachments.download.download_file",
+            f"{deadline.__package__}.job_attachments.download._download_file",
             side_effect=download_file,
         ),
         patch(f"{deadline.__package__}.job_attachments.download.get_s3_client"),
@@ -2556,7 +2556,7 @@ def test_handle_existing_vfs_no_mount_returns(test_manifest_one: dict):
     """
     manifest = decode_manifest(json.dumps(test_manifest_one))
     with patch(
-        f"{deadline.__package__}.job_attachments.download.VFSProcessManager.is_mount",
+        f"{deadline.__package__}.job_attachments.download.VFSProcessManager._is_mount",
         return_value=False,
     ) as mock_is_mount:
         result_manifest = handle_existing_vfs(
@@ -2579,11 +2579,11 @@ def test_handle_existing_vfs_success(
     session_path = Path("/some/session/dir")
     with (
         patch(
-            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.is_mount",
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager._is_mount",
             return_value=True,
         ) as mock_is_mount,
         patch(
-            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.get_manifest_path_for_mount",
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager._get_manifest_path_for_mount",
             return_value="/some/manifest/path",
         ) as mock_get_manifest_path,
         patch(
@@ -2646,7 +2646,7 @@ def test_mount_vfs_from_manifests(
             f"{deadline.__package__}.job_attachments.download._set_fs_group",
         ) as mock_set_vs_group,
         patch(
-            f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
+            f"{deadline.__package__}.job_attachments.download._handle_existing_vfs",
             return_value=merged_decoded,
         ) as mock_handle_existing,
         patch(
@@ -2747,7 +2747,7 @@ def test_mount_vfs_from_manifests_applies_permissions_to_directory_cache(
 
     with (
         patch(
-            f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
+            f"{deadline.__package__}.job_attachments.download._handle_existing_vfs",
             return_value=manifest,
         ),
         patch(
@@ -2792,7 +2792,7 @@ def test_mount_vfs_does_not_mutate_manifest_folder_permissions(
             side_effect=_capture_set_fs_group,
         ),
         patch(
-            f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
+            f"{deadline.__package__}.job_attachments.download._handle_existing_vfs",
             return_value=manifest,
         ),
         patch(
@@ -2909,11 +2909,11 @@ def test_handle_existing_vfs_refuses_a_live_mount_without_its_manifest(
     manifest = decode_manifest(json.dumps(test_manifest_one))
     with (
         patch(
-            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.is_mount",
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager._is_mount",
             return_value=True,
         ),
         patch(
-            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.get_manifest_path_for_mount",
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager._get_manifest_path_for_mount",
             return_value=None,
         ),
         patch(
