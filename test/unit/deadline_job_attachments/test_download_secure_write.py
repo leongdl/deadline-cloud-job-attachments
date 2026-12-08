@@ -20,6 +20,7 @@ import errno
 import io
 import json
 import os
+import stat
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -1227,7 +1228,36 @@ class TestSecureWriteGate:
         assert written.read_bytes() == PAYLOAD
         assert [p.name for p in download_dir.iterdir()] == ["frame.txt"]
 
-    def test_same_user_incremental_download_writes_by_path(self, tmp_path):
+    @pytest.mark.parametrize(
+        "local_dir, rel_path, expected",
+        [
+            ("rel", "a/f.txt", Path("rel") / "a" / "f.txt"),
+            ("rel", "a/../f.txt", Path("rel") / "a" / ".." / "f.txt"),
+        ],
+    )
+    def test_same_user_download_returns_the_path_mainline_returned(
+        self, tmp_path, monkeypatch, local_dir, rel_path, expected
+    ):
+        """Without a privilege boundary the returned path is not made absolute or normalized."""
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / local_dir / "a").mkdir(parents=True)
+        transfer = MagicMock()
+
+        def write_path(bucket, key, fileobj, subscribers):
+            Path(fileobj).write_bytes(PAYLOAD)
+            return MagicMock()
+
+        transfer.download.side_effect = write_path
+
+        _, written = _run_download_file(
+            Path(local_dir), rel_path, transfer, FileConflictResolution.OVERWRITE
+        )
+
+        assert written == expected
+
+    def test_same_user_incremental_download_writes_by_path(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
         dest = tmp_path / "outputs" / "frame.txt"
         dest.parent.mkdir()
         with patch.object(_manifest_s3_downloads, "_open_secure_download_target") as secure_open:
@@ -1285,6 +1315,36 @@ def _placeholder_fstat_inodes() -> Iterator[None]:
 
     with patch.object(os, "fstat", placeholder_fstat):
         yield
+
+
+class TestOverwriteKeepsPermissions:
+    def test_overwrite_keeps_the_mode_of_the_replaced_file(self, tmp_path):
+        """A path-based overwrite writes in place and keeps the mode; so does the rename."""
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        dest = download_dir / "frame.txt"
+        dest.write_text("old\n")
+        os.chmod(dest, 0o640)
+
+        _run_download_file(
+            download_dir, "frame.txt", _FakeTransferManager(), FileConflictResolution.OVERWRITE
+        )
+
+        assert dest.read_bytes() == PAYLOAD
+        assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o640
+
+    def test_overwrite_does_not_copy_set_id_bits(self, tmp_path):
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        dest = download_dir / "frame.txt"
+        dest.write_text("old\n")
+        os.chmod(dest, stat.S_ISUID | stat.S_ISGID | 0o750)
+
+        _run_download_file(
+            download_dir, "frame.txt", _FakeTransferManager(), FileConflictResolution.OVERWRITE
+        )
+
+        assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o750
 
 
 class TestFileSystemsWithoutHardLinksOrStableInodes:

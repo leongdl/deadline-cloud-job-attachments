@@ -63,6 +63,11 @@ class TestIncrementalDownloadLongPath:
         mock_collision_dict: DefaultDict[str, int] = defaultdict(int)
 
         with (
+            # This test covers the path-based write, used without a privilege boundary.
+            patch(
+                f"{deadline.__package__}.job_attachments._incremental_downloads._manifest_s3_downloads._use_secure_download_writes",
+                return_value=False,
+            ),
             patch(
                 f"{deadline.__package__}.job_attachments._incremental_downloads._manifest_s3_downloads._download_file_with_get_object"
             ) as mock_download_get_object,

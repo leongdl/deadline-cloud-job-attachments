@@ -315,8 +315,9 @@ class TestSetFsGroupForPosixSymlinkSafety:
             os.close(root_fd)
         assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o600
 
-    def test_hard_linked_file_is_refused(self, tmp_path):
+    def test_hard_linked_file_is_refused(self, tmp_path, monkeypatch):
         """A hard link inside the tree aliases an inode outside it."""
+        self._simulate_root_agent(monkeypatch)
         local_root = tmp_path / "assets"
         local_root.mkdir()
         victim = tmp_path / "victim"
@@ -331,6 +332,42 @@ class TestSetFsGroupForPosixSymlinkSafety:
                 fs_permission_settings=self._settings(),
             )
         assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o600
+
+    def test_hard_linked_file_is_changed_without_a_privilege_boundary(self, tmp_path):
+        """As the job user itself, a hard link aliases nothing it could not change."""
+        local_root = tmp_path / "assets"
+        local_root.mkdir()
+        other = tmp_path / "other"
+        other.write_text("frame\n")
+        os.chmod(other, 0o600)
+        os.link(other, local_root / "file.txt")
+
+        _set_fs_group_for_posix(
+            file_paths=[str(local_root / "file.txt")],
+            local_root=str(local_root),
+            fs_permission_settings=self._settings(),
+        )
+
+        assert stat.S_IMODE(os.lstat(local_root / "file.txt").st_mode) & 0o20
+
+    def test_unknown_group_raises_lookup_error_as_before(self, tmp_path):
+        """shutil.chown raised LookupError for an unknown group; callers may catch it."""
+        local_root = tmp_path / "assets"
+        local_root.mkdir()
+        (local_root / "file.txt").write_text("frame\n")
+        settings = PosixFileSystemPermissionSettings(
+            os_user=self._settings().os_user,
+            os_group="no-such-group-for-ja-tests",
+            dir_mode=0o20,
+            file_mode=0o20,
+        )
+
+        with pytest.raises(LookupError, match="no such group"):
+            _set_fs_group_for_posix(
+                file_paths=[str(local_root / "file.txt")],
+                local_root=str(local_root),
+                fs_permission_settings=settings,
+            )
 
     def test_fifo_does_not_block_and_is_refused(self, tmp_path):
         """A FIFO swapped in for a downloaded file must not hang the root pass."""
@@ -812,6 +849,7 @@ class TestRootAgentWithoutJobIdentity:
         with pytest.raises(PathOutsideDirectoryError):
             _open_directory_no_untrusted_symlinks(str(holder / "lib"), None, None)
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="Needs a directory the test user cannot write.")
     def test_refuses_a_link_whose_target_passes_through_a_writable_directory(
         self, trusted_temp_dir, monkeypatch
     ):

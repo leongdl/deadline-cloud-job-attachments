@@ -1254,12 +1254,15 @@ class TestVfsPidFileSecurity:
             patch.object(VFSProcessManager, "get_launch_environ", return_value={}),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen") as mock_popen,
             patch.object(VFSProcessManager, "wait_for_mount", return_value=True),
+            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
         ):
             mock_popen.return_value.pid = 12345
             with pytest.raises((OSError, PathOutsideDirectoryError)):
                 manager.start(session_dir)
 
         assert not victim.exists()
+        # A mount the pid file cannot record would outlive the session.
+        mock_shutdown.assert_called_once_with(str(tmp_path / "mount"), "test-user", session_dir)
 
     def test_manifest_path_must_be_a_direct_child_of_manifest_dir(self, tmp_path: Path):
         session_dir = self._make_session(tmp_path)
@@ -1271,6 +1274,10 @@ class TestVfsPidFileSecurity:
 
         pid_file.write_text(f"/mount:123:{outside}\n")
         assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") is None
+        # Even when a file with the same name is in the manifest directory.
+        (manifest_dir / outside.name).write_text("{}")
+        assert VFSProcessManager.get_manifest_path_for_mount(session_dir, "/mount") is None
+        (manifest_dir / outside.name).unlink()
 
         # A symlinked manifest inside the manifest directory is still refused.
         manifest_link = manifest_dir / "manifest.json"
@@ -1385,7 +1392,8 @@ class TestVfsPidFileRobustness:
     def test_start_tolerates_blank_and_malformed_pid_lines(self, tmp_path: Path):
         session_dir = self._make_session(tmp_path)
         pid_file = session_dir / DEADLINE_VFS_PID_FILE_NAME
-        pid_file.write_text("\nbroken\n/other:1:/m/o.json\n")
+        other_mount = session_dir / "other"
+        pid_file.write_text(f"\nbroken\n{other_mount}:1:/m/o.json\n/outside:2:/m/p.json\n")
         mount_point = str(tmp_path / "mount")
         manager = VFSProcessManager(
             asset_bucket="bucket",
@@ -1412,8 +1420,10 @@ class TestVfsPidFileRobustness:
             mock_popen.return_value.pid = 12345
             manager.start(session_dir)
 
+        # Blank, malformed and out-of-session lines are dropped, as kill_process_at_mount
+        # drops them.
         assert pid_file.read_text() == (
-            f"{mount_point}:12345:{tmp_path / 'manifest.json'}\n/other:1:/m/o.json\n"
+            f"{mount_point}:12345:{tmp_path / 'manifest.json'}\n{other_mount}:1:/m/o.json\n"
         )
 
 
@@ -1545,9 +1555,11 @@ class TestVfsPidFileRound4:
             patch.object(VFSProcessManager, "get_launch_environ", return_value={}),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen"),
             patch.object(VFSProcessManager, "wait_for_mount", return_value=True),
+            patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown,
         ):
             with pytest.raises(PathOutsideDirectoryError, match="larger than"):
                 manager.start(session_dir)
+        mock_shutdown.assert_called_once()
 
     def test_start_refuses_to_launch_over_an_existing_mount(self, tmp_path: Path):
         session_dir = self._make_session(tmp_path)

@@ -11,6 +11,7 @@ from .exceptions import AssetSyncError, PathOutsideDirectoryError
 from ._utils import _get_long_path_compatible_path, _is_relative_to, _normalize_windows_path
 from ._secure_fs import (
     _change_permission_for_posix_no_follow,
+    _has_privilege_boundary,
     _open_directory_no_untrusted_symlinks,
     _resolve_gid_for_group,
 )
@@ -85,6 +86,9 @@ def _set_fs_group_for_posix(  # pragma: posix-only
     dir_mode = fs_permission_settings.dir_mode
     file_mode = fs_permission_settings.file_mode
     gid = _resolve_gid_for_group(os_group)
+    # A hard link inside the tree can alias a file outside it, which matters only when
+    # this process can change files that the job user cannot.
+    refuse_hard_links = _has_privilege_boundary(fs_permission_settings.os_user, os_group)
 
     # The asset root is opened as a directory with the same no-untrusted-symlink
     # discipline as the paths below it. Its parent is job-writable in the worker's
@@ -114,7 +118,12 @@ def _set_fs_group_for_posix(  # pragma: posix-only
                     f"directory: {local_root}"
                 ) from e
             _change_permission_for_posix_no_follow(
-                root_fd, relative_path.parts, gid, file_mode, is_dir=False
+                root_fd,
+                relative_path.parts,
+                gid,
+                file_mode,
+                is_dir=False,
+                refuse_hard_links=refuse_hard_links,
             )
 
             # Collect the parent directories of each file (relative to the canonical

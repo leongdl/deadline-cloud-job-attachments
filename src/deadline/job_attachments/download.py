@@ -545,22 +545,26 @@ def download_file(
     modified_time_override = file.mtime / 1000000  # type: ignore[attr-defined]
 
     file_bytes = file.size
-    # Normalize the manifest path lexically before the containment check, and write to
-    # the same normalized path. The check resolves symbolic links; if the write path kept
-    # a ".." after an in-tree link, the kernel would apply it from the link target and
-    # could leave the download directory. An internal ".." that stays in the tree (for
-    # example "a/b/../c") is still accepted.
-    relative_path = os.path.normpath(file.path)
-    if relative_path == os.pardir or relative_path.startswith(os.pardir + os.sep):
-        raise PathOutsideDirectoryError(
-            f"The provided path is not under the root directory: {file.path}"
+    use_secure_writes = _use_secure_download_writes(os_user, os_group)
+    if use_secure_writes:  # pragma: posix-only
+        # Normalize the manifest path lexically before the containment check, and write
+        # to the same normalized path. The check resolves symbolic links; if the write
+        # path kept a ".." after an in-tree link, the kernel would apply it from the link
+        # target and could leave the download directory. An internal ".." that stays in
+        # the tree (for example "a/b/../c") is still accepted.
+        relative_path = os.path.normpath(file.path)
+        if relative_path == os.pardir or relative_path.startswith(os.pardir + os.sep):
+            raise PathOutsideDirectoryError(
+                f"The provided path is not under the root directory: {file.path}"
+            )
+        _ensure_paths_within_directory(str(Path(local_download_dir).resolve()), [relative_path])
+        local_file_path: Path = Path(os.path.abspath(local_download_dir)).joinpath(relative_path)
+    else:
+        _ensure_paths_within_directory(str(Path(local_download_dir).resolve()), [file.path])
+        # Python will handle the path separator '/' correctly on every platform.
+        local_file_path = _get_long_path_compatible_path(
+            Path(local_download_dir).joinpath(file.path)
         )
-    _ensure_paths_within_directory(str(Path(local_download_dir).resolve()), [relative_path])
-
-    # Python will handle the path separator '/' correctly on every platform.
-    local_file_path: Path = _get_long_path_compatible_path(
-        Path(os.path.abspath(local_download_dir)).joinpath(relative_path)
-    )
 
     s3_key = (
         f"{cas_prefix}/{file.hash}.{hash_algorithm.value}"
@@ -570,7 +574,7 @@ def download_file(
 
     secure_target: Optional[_SecureDownloadTarget] = None
     download_target: Union[str, _BinaryIO]
-    if _use_secure_download_writes(os_user, os_group):  # pragma: posix-only
+    if use_secure_writes:  # pragma: posix-only
         # The containment check above is path-based. The descriptor-relative open is
         # what prevents a symlink raced into the path from redirecting the write.
         secure_target = _open_secure_download_target(

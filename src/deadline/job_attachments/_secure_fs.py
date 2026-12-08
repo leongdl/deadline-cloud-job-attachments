@@ -24,7 +24,7 @@ from threading import Lock
 from typing import BinaryIO, Callable, DefaultDict, Optional, Set, Tuple
 
 from ._utils import _get_long_path_compatible_path
-from .exceptions import AssetSyncError, PathOutsideDirectoryError
+from .exceptions import PathOutsideDirectoryError
 from .models import FileConflictResolution
 
 _download_logger = logging.getLogger("deadline.job_attachments.download")
@@ -513,7 +513,10 @@ def _open_directory_no_untrusted_symlinks(
 
 
 def _resolve_gid_for_group(os_group: str) -> int:
-    """Resolve a POSIX group name to its gid. Raises AssetSyncError if it does not exist."""
+    """
+    Resolve a POSIX group name to its gid. Raises LookupError, with the message
+    ``shutil.chown`` uses, if the group does not exist.
+    """
     if sys.platform == "win32":
         raise EnvironmentError("This function can only be executed on POSIX systems.")
 
@@ -522,9 +525,7 @@ def _resolve_gid_for_group(os_group: str) -> int:
     try:
         return grp.getgrnam(os_group).gr_gid
     except KeyError as e:
-        raise AssetSyncError(
-            f"Cannot set file-system group: group '{os_group}' does not exist on this system."
-        ) from e
+        raise LookupError(f"no such group: {os_group!r}") from e
 
 
 def _change_permission_for_posix_no_follow(
@@ -533,6 +534,7 @@ def _change_permission_for_posix_no_follow(
     gid: int,
     mode: int,
     is_dir: bool,
+    refuse_hard_links: bool = True,
 ) -> None:
     """
     Add group ownership (``gid``) and the additive ``mode`` to ``<root_fd>/<relative_parts>``,
@@ -552,7 +554,8 @@ def _change_permission_for_posix_no_follow(
     A target may be a regular file or a directory. VFS setup passes its cache, manifest,
     and log directories through the file pass (file_mode) before the directory pass
     (dir_mode), so a directory is a valid target for either pass. FIFOs, sockets, devices,
-    symbolic links, and hard-linked regular files are rejected.
+    and symbolic links are rejected, and so are hard-linked regular files unless
+    ``refuse_hard_links`` is False.
 
     Raises:
         PathOutsideDirectoryError: if any component below the root is a symbolic link, an
@@ -617,7 +620,7 @@ def _change_permission_for_posix_no_follow(
             raise PathOutsideDirectoryError(
                 "The path below the asset root is neither a regular file nor a directory."
             )
-        elif target_stat.st_nlink > 1:
+        elif refuse_hard_links and target_stat.st_nlink > 1:
             # A hard link inside the tree can refer to an inode outside it.
             raise PathOutsideDirectoryError(
                 "The file below the asset root has multiple hard links and cannot "
@@ -938,6 +941,7 @@ class _SecureDownloadTarget:
                     f"published: {self.path}"
                 )
             if self._publish_mode == _PUBLISH_RENAME:
+                self._keep_permissions_of_replaced_file()
                 os.rename(
                     self._write_name,
                     self._final_name,
@@ -955,6 +959,25 @@ class _SecureDownloadTarget:
             return False
         self._release()
         return True
+
+    def _keep_permissions_of_replaced_file(self) -> None:
+        """
+        Give the download the permission bits of the regular file it replaces.
+
+        A path-based overwrite writes into the existing file and keeps its mode. The
+        rename here replaces the file instead, so the old mode is copied to keep that
+        behaviour. The set-user-ID, set-group-ID and sticky bits are not copied, and
+        neither is the owner: the file belongs to this process, as any file it creates
+        does. Other hard links to the old file keep the old content.
+        """
+        if sys.platform == "win32":
+            raise EnvironmentError("This function can only be executed on POSIX systems.")
+        try:
+            old_stat = os.stat(self._final_name, dir_fd=self._dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(old_stat.st_mode):
+            os.fchmod(self._utime_fd, stat.S_IMODE(old_stat.st_mode) & 0o777)
 
     def _claim_final_name(self) -> None:
         """

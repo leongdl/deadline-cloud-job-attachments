@@ -5,6 +5,7 @@ import os
 import re as _re
 import shutil
 import subprocess
+import sys as _sys
 import time
 from pathlib import Path
 import threading
@@ -266,6 +267,9 @@ class VFSProcessManager(object):
         :param os_user: the user running the job.
         """
         log.info("Terminating all VFS processes.")
+        if _sys.platform == "win32":
+            log.warning("The VFS is not supported on Windows; there are no VFS processes.")
+            return
         try:
             session_fd = cls._open_session_dir(session_dir, os_user)
         except FileNotFoundError:
@@ -885,26 +889,45 @@ class VFSProcessManager(object):
             log.error("Failed to mount, shutting down")
             raise VFSFailedToMountError
 
+        try:
+            self._record_mount_in_pid_file(session_dir)
+        except BaseException:
+            # A mount that the pid file does not record would outlive the session, so it
+            # is shut down before the error is raised.
+            log.error(f"Failed to record the VFS at {self._mount_point}; shutting it down")
+            try:
+                VFSProcessManager.shutdown_libfuse_mount(
+                    os.fspath(self._mount_point), self._os_user, session_dir
+                )
+            except Exception as e:
+                # The error that stopped the recording is the one to report.
+                log.error(f"Failed to shut down the VFS at {self._mount_point}: {e}")
+            raise
+
+    def _record_mount_in_pid_file(self, session_dir: Path) -> None:
+        """
+        Add this VFS to the session's pid file, replacing any entry for the same mount.
+
+        The pid file lives in the job-writable session directory, so it is read and
+        rewritten through one descriptor and never re-opened by path. The rewrite keeps
+        the entries ``_session_pid_entries`` accepts, as ``kill_process_at_mount`` does.
+        """
+        if self._vfs_proc is None:
+            raise VFSFailedToMountError("The VFS process was not started.")
         session_fd = self._open_session_dir(session_dir, self._os_user, self._os_group)
         try:
-            # Read, replace, and rewrite the pid file through one descriptor. The file
-            # lives in the job-writable session directory, so it must never be resolved
-            # and re-opened by path.
             pid_fd = self._open_pid_file_at(session_fd, os.O_RDWR | os.O_CREAT)
             with os.fdopen(pid_fd, "r+") as file:
                 lines = self._read_pid_file_lines(file)
                 file.seek(0)
                 file.truncate()
                 file.write(f"{self._mount_point}:{self._vfs_proc.pid}:{self._manifest_path}\n")
-                for line in lines:
-                    entry = self._parse_pid_line(line)
-                    if entry is None:
-                        continue
+                for entry in self._session_pid_entries(lines, session_dir):
                     entry_mount_point, entry_pid, _ = entry
-                    if self._mount_point != entry_mount_point:
-                        file.write(f"{line.strip()}\n")
-                    else:
+                    if os.fspath(self._mount_point) == entry_mount_point:
                         log.warning(f"Pid {entry_pid} entry not removed at {entry_mount_point}")
+                        continue
+                    file.write(":".join(entry) + "\n")
         finally:
             os.close(session_fd)
 

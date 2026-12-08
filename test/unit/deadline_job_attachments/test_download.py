@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import re
 import stat
 
 from collections import Counter
@@ -77,6 +78,7 @@ from deadline.job_attachments.exceptions import (
     JobAttachmentsS3ClientError,
     MissingAssetRootError,
     PathOutsideDirectoryError,
+    VFSFailedToMountError,
 )
 from deadline.job_attachments.models import (
     Attachments,
@@ -2143,6 +2145,8 @@ class TestFullDownload:
             ),
             patch("pathlib.Path.mkdir"),
             patch("os.utime"),
+            # This test covers the path-based write, used without a privilege boundary.
+            patch.object(download, "_use_secure_download_writes", return_value=False),
         ):
             # Call download_file with CREATE_COPY resolution
             download_file(
@@ -2870,6 +2874,58 @@ def test_read_manifest_file_does_not_follow_symlink(tmp_path: Path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only ownership path.")
+def test_read_manifest_file_refuses_a_hard_linked_manifest(tmp_path: Path, test_manifest_one):
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(test_manifest_one))
+    manifest_dir = tmp_path / "manifests"
+    manifest_dir.mkdir()
+    os.link(outside, manifest_dir / "manifest.json")
+
+    with pytest.raises(PathOutsideDirectoryError):
+        _read_manifest_file(manifest_dir / "manifest.json")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only ownership path.")
+def test_write_manifest_to_temp_file_writes_a_private_new_file(
+    test_manifest_one: dict, tmp_path: Path
+):
+    manifest = decode_manifest(json.dumps(test_manifest_one))
+
+    first = _write_manifest_to_temp_file(manifest, tmp_path)
+    second = _write_manifest_to_temp_file(manifest, tmp_path)
+
+    assert first != second
+    for path in (first, second):
+        assert os.path.dirname(path) == str(tmp_path)
+        assert re.fullmatch(r"deadline-merged-manifest-[0-9a-f]+\.json", os.path.basename(path))
+        assert decode_manifest(Path(path).read_text()) == manifest
+        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o600
+
+
+def test_handle_existing_vfs_refuses_a_live_mount_without_its_manifest(
+    test_manifest_one: dict, tmp_path: Path
+):
+    """Mounting again over a live VFS whose manifest is gone would stack two mounts."""
+    manifest = decode_manifest(json.dumps(test_manifest_one))
+    with (
+        patch(
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.is_mount",
+            return_value=True,
+        ),
+        patch(
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.get_manifest_path_for_mount",
+            return_value=None,
+        ),
+        patch(
+            f"{deadline.__package__}.job_attachments.download.VFSProcessManager.kill_process_at_mount",
+        ) as mock_kill,
+    ):
+        with pytest.raises(VFSFailedToMountError):
+            handle_existing_vfs(manifest, tmp_path, "/some/mount", "test-user")
+    mock_kill.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only ownership path.")
 def test_write_manifest_to_temp_file_refuses_symlinked_directory(
     test_manifest_one: dict, tmp_path: Path, monkeypatch
 ):
@@ -3459,6 +3515,8 @@ def test_download_file_allows_path_within_download_dir(tmp_path):
         ),
         patch("pathlib.Path.mkdir"),
         patch("os.utime"),
+        # This test covers the path-based write, used without a privilege boundary.
+        patch.object(download, "_use_secure_download_writes", return_value=False),
     ):
         download_file(
             file_path,
