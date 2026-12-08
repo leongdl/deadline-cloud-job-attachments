@@ -1347,6 +1347,27 @@ class TestOverwriteKeepsPermissions:
 
         assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o750
 
+    @pytest.mark.parametrize(
+        "resolution",
+        [
+            FileConflictResolution.SKIP,
+            FileConflictResolution.OVERWRITE,
+            FileConflictResolution.CREATE_COPY,
+        ],
+    )
+    def test_a_permissive_umask_does_not_make_a_new_file_writable_by_others(
+        self, tmp_path, resolution
+    ):
+        download_dir = tmp_path / "assets"
+        download_dir.mkdir()
+        old_umask = os.umask(0o000)
+        try:
+            _run_download_file(download_dir, "frame.txt", _FakeTransferManager(), resolution)
+        finally:
+            os.umask(old_umask)
+
+        assert stat.S_IMODE(os.stat(download_dir / "frame.txt").st_mode) == 0o644
+
 
 class TestFileSystemsWithoutHardLinksOrStableInodes:
     """exFAT and FAT32 have no hard links, and exFAT on macOS has no stable inodes."""

@@ -22,7 +22,7 @@ from .exceptions import (
 
 from .os_file_permission import PosixFileSystemPermissionSettings
 from ._secure_fs import (
-    _OPEN_DEFAULT_CREATE_MODE,
+    _NEW_FILE_MODE,
     _ensure_directory_no_untrusted_symlinks,
     _open_directory_no_untrusted_symlinks,
     _open_regular_file_at,
@@ -147,14 +147,14 @@ class VFSProcessManager(object):
         The job user can write the session directory, so the name is opened without
         following a link or blocking on a FIFO, and anything but a regular single-link
         file no larger than _MAX_PID_FILE_BYTES is refused. When ``flags`` contains
-        O_CREAT, the umask narrows the new file's mode as it does for open().
+        O_CREAT, a new file gets mode 0o644, narrowed by the umask.
         """
         fd, pid_stat = _open_regular_file_at(
             session_fd,
             DEADLINE_VFS_PID_FILE_NAME,
             flags,
             "The VFS pid file",
-            mode=_OPEN_DEFAULT_CREATE_MODE,
+            mode=_NEW_FILE_MODE,
         )
         if pid_stat.st_size > _MAX_PID_FILE_BYTES:
             os.close(fd)

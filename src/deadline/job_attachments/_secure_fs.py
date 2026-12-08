@@ -45,12 +45,11 @@ _NO_FOLLOW_OPEN_FLAGS = (
     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 )
 
-# The mode open() passes when it creates a file (0o666). The process umask narrows it,
-# so a file created with os.open and this mode gets the same permissions as one created
-# with open(). It is spelled out from stat constants so that its meaning is visible.
-_OPEN_DEFAULT_CREATE_MODE = (
-    stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH
-)
+# The mode of a new file: the owner can read and write it, everyone else can read it.
+# The process umask can narrow it further. With the usual umask of 0o022 this is the
+# mode open() would give, so readers such as the job user's own download step keep
+# read access, but a permissive umask no longer makes the file writable by others.
+_NEW_FILE_MODE = 0o644
 
 _MAX_SYMLINK_FOLLOWS = 40
 
@@ -590,7 +589,7 @@ def _open_regular_file_at(
     return fd, file_stat
 
 
-def _create_file_exclusive_at(dir_fd: int, name: str, mode: int = _OPEN_DEFAULT_CREATE_MODE) -> int:
+def _create_file_exclusive_at(dir_fd: int, name: str, mode: int = _NEW_FILE_MODE) -> int:
     """
     Create ``name`` below ``dir_fd`` for writing and return its descriptor. Fails with
     FileExistsError if any entry, a symbolic link included, already has the name, so a

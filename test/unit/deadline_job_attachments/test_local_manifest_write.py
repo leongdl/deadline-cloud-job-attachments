@@ -171,15 +171,18 @@ class TestRootWriteDoesNotFollowLinks:
             stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
         )
 
-    def test_the_umask_sets_the_mode_as_for_open(self, tmp_path, manifest, root_agent):
+    @pytest.mark.parametrize("umask", [0o022, 0o002, 0o000])
+    def test_a_new_manifest_is_readable_by_all_and_writable_by_the_owner_only(
+        self, tmp_path, manifest, root_agent, umask
+    ):
+        """The job user reads the file later; nobody else may change it."""
         session_dir = _session(tmp_path)
-        old_umask = os.umask(0o022)
+        old_umask = os.umask(umask)
         try:
             written = _write(session_dir, manifest)
         finally:
             os.umask(old_umask)
 
-        # open(path, "w") creates 0o666 & ~umask; the job user reads the file later.
         assert stat.S_IMODE(os.stat(written).st_mode) == (
             stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
         )
