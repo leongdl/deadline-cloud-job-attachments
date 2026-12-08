@@ -2,7 +2,8 @@
 """
 Tests for writing the local input manifest into the session directory.
 
-The worker agent runs ``AssetSync._check_and_write_local_manifests`` as root, with the
+The worker agent runs ``AssetSync._check_and_write_local_manifests`` as root on
+service-managed fleets and as its own user on customer-managed fleets, with the
 job-writable session directory as the write directory, before the job's download step.
 The write must not follow a symbolic link the job planted at the manifest file or at
 the manifests directory.
@@ -142,6 +143,18 @@ class TestRootWriteDoesNotFollowLinks:
         assert decode_manifest(written.read_text()) == manifest
         assert sorted(p.name for p in written.parent.iterdir()) == [MANIFEST_NAME]
 
+    def test_a_replaced_manifest_keeps_its_permission_bits(self, tmp_path, manifest, root_agent):
+        session_dir = _session(tmp_path)
+        (session_dir / "manifests").mkdir()
+        existing = session_dir / "manifests" / MANIFEST_NAME
+        existing.write_text("stale")
+        os.chmod(existing, stat.S_IRUSR | stat.S_IWUSR)
+
+        written = _write(session_dir, manifest)
+
+        assert decode_manifest(written.read_text()) == manifest
+        assert stat.S_IMODE(os.stat(written).st_mode) == stat.S_IRUSR | stat.S_IWUSR
+
     def test_the_umask_sets_the_mode_as_for_open(self, tmp_path, manifest, root_agent):
         session_dir = _session(tmp_path)
         old_umask = os.umask(0o022)
@@ -217,6 +230,22 @@ class TestNonRootAgentWrite:
 
         assert decode_manifest((real / "session" / "manifests" / MANIFEST_NAME).read_text()) == (
             manifest
+        )
+
+    def test_a_dot_dot_after_a_link_resolves_as_the_kernel_does(self, tmp_path, manifest):
+        """
+        ``<link>/../session`` names the session next to the link's target, as the
+        returned path and the mapping file next to the manifest resolve it.
+        """
+        (tmp_path / "x" / "y").mkdir(parents=True)
+        (tmp_path / "x" / "session").mkdir()
+        (tmp_path / "link").symlink_to(tmp_path / "x" / "y", target_is_directory=True)
+
+        written = _write(tmp_path / "link" / ".." / "session", manifest)
+
+        assert written.is_file()
+        assert os.path.realpath(written) == str(
+            tmp_path / "x" / "session" / "manifests" / MANIFEST_NAME
         )
 
     def test_a_dot_dot_in_the_write_directory_still_works(self, tmp_path, manifest):

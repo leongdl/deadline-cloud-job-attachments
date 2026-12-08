@@ -95,6 +95,10 @@ class VFSProcessManager(object):
 
     _mount_point: str
     _vfs_proc: Optional[subprocess.Popen]
+    # Mounts started by this process, per session directory, so that cleanup does not
+    # depend on the job-writable pid file to find them.
+    _started_mounts: Dict[str, List[str]] = {}
+    _started_mounts_lock = threading.Lock()
     _vfs_thread: Optional[threading.Thread]
     _mount_temp_directory: Optional[str]
     _run_path: Optional[Union[os.PathLike, str]]
@@ -204,19 +208,26 @@ class VFSProcessManager(object):
     def _is_mount_point_in_session(mount_point: str, session_dir: Path) -> bool:
         """
         Whether a pid-file mount point may be acted on: an absolute path strictly
-        below the session directory. Anything else in the job-writable pid file is
-        ignored, so it cannot direct the agent to unmount or wait on other paths.
+        below the session directory, before and after resolving links. Anything else in
+        the job-writable pid file is ignored, so it cannot direct the agent to unmount or
+        wait on other paths.
         """
         if not mount_point or not os.path.isabs(mount_point):
             return False
-        session_abs = os.path.abspath(os.fspath(session_dir))
-        mount_abs = os.path.abspath(mount_point)
-        if mount_abs == session_abs:
-            return False
-        try:
-            return os.path.commonpath([session_abs, mount_abs]) == session_abs
-        except ValueError:
-            return False
+        # Check the path as written and as resolved: findmnt and fusermount3 follow
+        # links, so a link in the session directory must not lead them elsewhere.
+        for session_path, mount_path in (
+            (os.path.abspath(os.fspath(session_dir)), os.path.abspath(mount_point)),
+            (os.path.realpath(os.fspath(session_dir)), os.path.realpath(mount_point)),
+        ):
+            if mount_path == session_path:
+                return False
+            try:
+                if os.path.commonpath([session_path, mount_path]) != session_path:
+                    return False
+            except ValueError:
+                return False
+        return True
 
     @classmethod
     def _session_pid_entries(
@@ -260,6 +271,54 @@ class VFSProcessManager(object):
         return session_fd
 
     @classmethod
+    def _read_pid_file_at(cls, session_fd: int, session_dir: Path) -> Optional[List[str]]:
+        """
+        Read the session's pid file through ``session_fd`` and return its lines.
+
+        Returns None, after logging, when the file is missing or is refused as unsafe: a
+        link, a special file, a hard-linked file, a file that is too large, or one that is
+        not UTF-8.
+        """
+        pid_path = session_dir / DEADLINE_VFS_PID_FILE_NAME
+        try:
+            pid_fd = cls._open_pid_file_at(session_fd, os.O_RDONLY)
+        except FileNotFoundError:
+            log.warning(f"VFS pid file not found at {pid_path}")
+            return None
+        except (OSError, _PathOutsideDirectoryError) as e:
+            log.warning(f"Refusing to read VFS pid file at {pid_path}: {e}")
+            return None
+        try:
+            with os.fdopen(pid_fd, "r") as file:
+                return cls._read_pid_file_lines(file)
+        except (OSError, _PathOutsideDirectoryError, UnicodeDecodeError) as e:
+            log.warning(f"Refusing to read VFS pid file at {pid_path}: {e}")
+            return None
+
+    @classmethod
+    def _remember_started_mount(cls, session_dir: Path, mount_point: str) -> None:
+        """Record a mount this process started, outside the job-writable pid file."""
+        key = os.path.abspath(os.fspath(session_dir))
+        with cls._started_mounts_lock:
+            mounts = cls._started_mounts.setdefault(key, [])
+            if mount_point not in mounts:
+                mounts.append(mount_point)
+
+    @classmethod
+    def _forget_started_mount(cls, session_dir: Path, mount_point: str) -> None:
+        key = os.path.abspath(os.fspath(session_dir))
+        with cls._started_mounts_lock:
+            mounts = cls._started_mounts.get(key, [])
+            if mount_point in mounts:
+                mounts.remove(mount_point)
+
+    @classmethod
+    def _take_started_mounts(cls, session_dir: Path) -> List[str]:
+        key = os.path.abspath(os.fspath(session_dir))
+        with cls._started_mounts_lock:
+            return cls._started_mounts.pop(key, [])
+
+    @classmethod
     def kill_all_processes(cls, session_dir: Path, os_user: str) -> None:
         """
         Kill all existing VFS processes when outputs have been uploaded.
@@ -276,66 +335,49 @@ class VFSProcessManager(object):
             log.warning(f"VFS session directory not found at {session_dir}")
             return
         try:
-            try:
-                pid_fd = cls._open_pid_file_at(session_fd, os.O_RDONLY)
-            except FileNotFoundError:
-                log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
-                return
-            except (OSError, _PathOutsideDirectoryError) as e:
-                log.warning(
-                    f"Refusing to read VFS pid file at "
-                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
-                )
-                # Remove the unsafe directory entry itself (for example a planted
-                # symlink), never the object it points to.
-                try:
-                    os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
-                except OSError:
-                    # Best effort: the warning above already reports the refusal.
-                    pass
-                return
-            try:
-                with os.fdopen(pid_fd, "r") as file:
-                    lines = cls._read_pid_file_lines(file)
-            except (OSError, _PathOutsideDirectoryError, UnicodeDecodeError) as e:
-                log.warning(
-                    f"Refusing to read VFS pid file at "
-                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
-                )
-                try:
-                    os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
-                except OSError:
-                    # Best effort: the warning above already reports the refusal.
-                    pass
-                return
-            # The total time across all mounts is bounded, so a pid file full of entries
-            # cannot keep the agent waiting for each one in turn. Once the budget is
-            # spent, the remaining mounts are left for the session cleanup to remove.
+            # Mounts this process started are known without the job-writable pid file,
+            # so they are shut down first, each with at least one attempt, and the job
+            # cannot crowd them out. The pid file adds the mounts started elsewhere.
+            own_mounts = cls._take_started_mounts(session_dir)
+            lines = cls._read_pid_file_at(session_fd, session_dir) or []
+            file_mounts = [
+                entry[0]
+                for entry in cls._session_pid_entries(lines, session_dir)
+                if entry[0] not in own_mounts
+            ]
+            # The total time is bounded, so a pid file full of entries cannot keep the
+            # agent waiting for each one in turn. Pid-file mounts left over when the
+            # budget is spent are not shut down.
             wait_deadline = time.monotonic() + _MAX_TOTAL_SHUTDOWN_WAIT_SECONDS
-            entries = cls._session_pid_entries(lines, session_dir)
-            for index, entry in enumerate(entries):
-                mount_point = entry[0]
+            all_mounts = own_mounts + file_mounts
+            for index, mount_point in enumerate(all_mounts):
                 remaining_wait = int(wait_deadline - time.monotonic())
-                if remaining_wait <= 0:
+                if remaining_wait <= 0 and index >= len(own_mounts):
                     log.warning(
                         f"Stopped shutting down VFS mounts after "
                         f"{_MAX_TOTAL_SHUTDOWN_WAIT_SECONDS} seconds; "
-                        f"{len(entries) - index} mounts were not shut down."
+                        f"{len(all_mounts) - index} mounts were not shut down."
                     )
                     break
                 try:
                     cls.shutdown_libfuse_mount(
-                        mount_point, os_user, session_dir, mount_wait_seconds=remaining_wait
+                        mount_point,
+                        os_user,
+                        session_dir,
+                        mount_wait_seconds=max(0, remaining_wait),
                     )
                 except Exception as e:
                     # One failed mount must not leave the remaining mounts running.
                     log.warning(f"Failed to shut down VFS mount at {mount_point}: {e}")
-            # Unlink the directory entry itself, never the target of a symlink.
+            # Unlink the directory entry itself, never the target of a symlink. An unsafe
+            # entry the reader refused is removed the same way.
             try:
                 os.unlink(DEADLINE_VFS_PID_FILE_NAME, dir_fd=session_fd)
             except FileNotFoundError:
                 # Already removed, which is the state this step wants.
                 pass
+            except OSError as e:
+                log.warning(f"Could not remove the VFS pid file in {session_dir}: {e}")
         finally:
             os.close(session_fd)
 
@@ -442,6 +484,7 @@ class VFSProcessManager(object):
         if mount_point_found:
             # The pid file has already been rewritten without this entry; shut the
             # mount down after the descriptor is released.
+            cls._forget_started_mount(session_dir, mount_point)
             cls.shutdown_libfuse_mount(mount_point, os_user, session_dir)
         return mount_point_found
 
@@ -471,28 +514,12 @@ class VFSProcessManager(object):
             log.warning(f"VFS session directory not found at {session_dir}")
             return None
         try:
-            try:
-                pid_fd = cls._open_pid_file_at(session_fd, os.O_RDONLY)
-            except FileNotFoundError:
-                log.warning(f"VFS pid file not found at {session_dir / DEADLINE_VFS_PID_FILE_NAME}")
-                return None
-            except (OSError, _PathOutsideDirectoryError) as e:
-                log.warning(
-                    f"Refusing to read VFS pid file at "
-                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
-                )
-                return None
-            try:
-                with os.fdopen(pid_fd, "r") as file:
-                    lines = cls._read_pid_file_lines(file)
-            except (OSError, _PathOutsideDirectoryError, UnicodeDecodeError) as e:
-                log.warning(
-                    f"Refusing to read VFS pid file at "
-                    f"{session_dir / DEADLINE_VFS_PID_FILE_NAME}: {e}"
-                )
-                return None
+            read_lines = cls._read_pid_file_at(session_fd, session_dir)
         finally:
             os.close(session_fd)
+        if read_lines is None:
+            return None
+        lines = read_lines
 
         manifest_dir = session_dir / VFS_MANIFEST_FOLDER_IN_SESSION
         manifest_dir_abs = os.path.abspath(os.fspath(manifest_dir))
@@ -540,8 +567,8 @@ class VFSProcessManager(object):
         use findmnt instead
 
         :param timeout_result: what to return when findmnt does not finish in
-            _FINDMNT_TIMEOUT_SECONDS. A caller waiting for a mount to disappear passes
-            True so a hung findmnt is not read as "unmounted".
+            _FINDMNT_TIMEOUT_SECONDS. A caller that must not act as if nothing is mounted
+            when it cannot tell passes True.
         """
         # "--" ends option parsing, so a path such as "--poll" is not read as an option.
         try:
@@ -846,7 +873,8 @@ class VFSProcessManager(object):
         :raises VFSFailedToMountError: if a file system is already mounted at the mount
             point, or the VFS does not mount.
         :raises PathOutsideDirectoryError: if the session's pid file is a link, a special
-            file, a hard-linked file or too large. The new mount is shut down first.
+            file, a hard-linked file or too large. The new mount is shut down first, as it
+            is for any other error while the pid file is read or written.
         """
         self._run_path = session_dir
         log.info(f"Using run_path {self._run_path}")
@@ -942,6 +970,7 @@ class VFSProcessManager(object):
                     file.write(":".join(entry) + "\n")
         finally:
             os.close(session_fd)
+        VFSProcessManager._remember_started_mount(session_dir, os.fspath(self._mount_point))
 
     def get_mount_point(self) -> Union[os.PathLike, str]:
         return self._mount_point

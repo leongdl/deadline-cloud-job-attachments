@@ -6,11 +6,17 @@ The worker agent runs some job attachments file operations with more privilege t
 job user, for example as root in a session directory the job user can write. A path the
 job user can change must not redirect those operations, so the functions here open each
 path component relative to the previous directory descriptor with O_NOFOLLOW and act on
-the descriptors they opened. Everything in this module is POSIX-only.
+the descriptors they opened. Apart from ``_has_privilege_boundary``, which answers False
+on Windows, everything here is POSIX-only.
 
-Known limit: opening a directory on a FUSE mount whose server has stopped blocks. A job
-user who can mount FUSE file systems with ``allow_other`` in the session directory can
-therefore stall these operations, as it could stall the path-based ones before them.
+Known limits:
+
+- A directory is trusted when the job user cannot write it. A directory that a third
+  unprivileged user can write is therefore trusted, and so are that user's links in it.
+- Only Linux POSIX ACLs are checked; macOS ACLs and NFSv4 ACLs are not seen.
+- Opening a directory on a FUSE mount whose server has stopped blocks. A job user who can
+  mount FUSE file systems with ``allow_other`` in the session directory can therefore
+  stall these operations, as it could stall the path-based ones before them.
 """
 
 import errno
@@ -251,14 +257,13 @@ _MAX_SYMLINK_FOLLOWS = 40
 
 def _directory_path_for_fd(fd: int, fallback: str) -> str:
     """
-    Best-effort canonical path of an open directory descriptor.
+    The path of an open directory descriptor, for resolving a relative link target
+    against the directory that actually contains the link.
 
-    Used to resolve a relative symbolic-link target against the directory that actually
-    contains the link. On Linux, ``/proc/self/fd`` names the directory that was actually
-    opened. ``/proc`` is not available on macOS (where, for example, /tmp is a relative
-    link to private/tmp), so the tracked path is canonicalized instead. The tracked path
-    contains only components the walker already accepted, so resolving it follows the
-    same trusted links.
+    Linux names the opened directory in ``/proc/self/fd`` and macOS returns it from
+    ``fcntl(F_GETPATH)``, so neither depends on a path the job user could change. Only a
+    platform with neither falls back to canonicalizing the tracked path, which contains
+    only components the walker already accepted.
     """
     try:
         proc_path = os.readlink(f"/proc/self/fd/{fd}")
@@ -266,6 +271,21 @@ def _directory_path_for_fd(fd: int, fallback: str) -> str:
         proc_path = ""
     if os.path.isabs(proc_path) and not proc_path.endswith(" (deleted)"):
         return proc_path
+    if sys.platform == "win32":
+        return os.path.realpath(fallback)
+    import fcntl
+
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is not None:
+        try:
+            # MAXPATHLEN is 1024 on macOS; the result is NUL-terminated.
+            raw = fcntl.fcntl(fd, f_getpath, bytes(1024))
+            path = os.fsdecode(raw.split(b"\0", 1)[0])
+            if os.path.isabs(path):
+                return path
+        except OSError:
+            # Fall back to the tracked path below.
+            pass
     return os.path.realpath(fallback)
 
 
@@ -369,7 +389,7 @@ def _open_dir_component(
     created = False
     # O_DIRECTORY turns a non-directory into ENOTDIR, and O_NOFOLLOW turns a link into
     # ELOOP. Both exist on every POSIX platform the worker runs on; getattr only lets
-    # the module import on Windows.
+    # mypy check this module for Windows, where the flags are not defined.
     open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
     no_follow = getattr(os, "O_NOFOLLOW", 0)
 
@@ -517,7 +537,8 @@ def _change_permission_for_posix_no_follow(
     being opened, doing it per component guarantees no symlink anywhere in the chain below
     the trusted root is followed, even under a concurrent swap. This closes the race between
     the containment check and the permission change, and mirrors the O_NOFOLLOW discipline
-    already used by ``upload._open_non_symlink_file_binary``.
+    already used by
+    ``upload.S3AssetUploader._open_non_symlink_file_binary``.
 
     Only the current component's descriptor is retained; each parent is closed after its
     child is opened. The caller-owned ``root_fd`` is never closed.
@@ -557,7 +578,7 @@ def _change_permission_for_posix_no_follow(
                 # ENOTDIR: an intermediate component is not a directory (e.g. a symlink to
                 # a file, or a file swapped in).
                 # ENXIO: the path is a socket, or a device without a driver.
-                if e.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "ENXIO", -1)):
+                if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENXIO):
                     raise PathOutsideDirectoryError(
                         "Refusing to change permissions through a symbolic link or "
                         f"non-regular component '{component}' below the asset root; the "
@@ -632,10 +653,10 @@ def _open_child_directory_no_follow(dir_fd: int, name: str, create: bool) -> int
             raise
 
 
-def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, text: str) -> Path:
+def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, text: str) -> None:
     """
-    Create or replace ``<base_dir>/<subdirectory>/<name>`` with ``text`` and return its
-    path. Neither ``subdirectory`` nor ``name`` is ever followed as a symbolic link.
+    Create or replace ``<base_dir>/<subdirectory>/<name>`` with ``text``. Neither
+    ``subdirectory`` nor ``name`` is ever followed as a symbolic link.
 
     The worker agent writes local input manifests this way into the session directory,
     which the job user can write. It may run as root or as an agent user other than the
@@ -644,22 +665,24 @@ def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, t
 
     - ``base_dir`` is opened, and created where missing, with the no-untrusted-symlink
       walk. As root, a link on that path is followed only in a directory with owner
-      uid 0 that no group, other or ACL entry can write. A non-root caller follows its
-      own links there.
+      uid 0 that no group, other or ACL entry can write. A non-root caller follows any
+      link on that path, as path-based code would.
     - ``subdirectory`` is opened with O_NOFOLLOW, and created where missing. A link at
       that name is refused.
     - The text goes to a new temporary entry created with O_EXCL and O_NOFOLLOW, in text
       mode with the mode ``open()`` uses, and the entry is renamed over ``name``. Rename
       replaces the directory entry, so a symbolic link or hard link at ``name`` is
-      replaced and its target is not written.
+      replaced and its target is not written. A regular file being replaced passes its
+      permission bits on, as writing into it would have kept them.
 
     If the job user swaps the temporary entry before the rename, ``name`` refers to an
     entry the job user created, which it could already have put there itself.
     """
     if not _has_privilege_boundary(None, None):
-        # Without a privilege boundary the textual collapse of ".." is harmless, and it
-        # keeps a caller-configured directory with ".." working as it did.
-        base_dir = os.path.abspath(base_dir)
+        # Without a privilege boundary every link on this path is followed anyway, so
+        # resolve it the way the kernel would. That keeps a caller-configured directory
+        # with ".." after a link working as it did.
+        base_dir = os.path.realpath(base_dir)
     base_fd, _ = _open_directory_no_untrusted_symlinks(base_dir, None, None, create=True)
     try:
         dir_fd = _open_child_directory_no_follow(base_fd, subdirectory, create=True)
@@ -669,6 +692,7 @@ def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, t
         temp_name = _new_random_name(".deadline-manifest-")
         file_fd = _create_file_exclusive_at(dir_fd, temp_name)
         try:
+            _copy_permissions_of_entry(dir_fd, name, file_fd)
             with os.fdopen(file_fd, "w") as file:
                 file.write(text)
             os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -682,15 +706,6 @@ def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, t
             raise
     finally:
         os.close(dir_fd)
-    return Path(base_dir, subdirectory, name)
-
-
-_DOWNLOAD_FILE_OPEN_FLAGS = (
-    os.O_WRONLY
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_NONBLOCK", 0)
-    | getattr(os, "O_CLOEXEC", 0)
-)
 
 
 _PUBLISH_RENAME = "rename"
@@ -723,10 +738,6 @@ on Linux returns EPERM, and exFAT on macOS returns ENOTSUP.
 def _new_random_name(prefix: str, suffix: str = "") -> str:
     """A name that no other process can predict, for a new entry in a shared directory."""
     return f"{prefix}{secrets.token_hex(8)}{suffix}"
-
-
-def _new_download_temp_name() -> str:
-    return _new_random_name(".deadline-download-")
 
 
 def _has_stable_inode_identity(dir_fd: int, name: str, file_stat: os.stat_result) -> bool:
@@ -825,8 +836,8 @@ class _SecureDownloadTarget:
         write_name: str,
         path: Path,
         file_fd: int,
-        publish_mode: str = _PUBLISH_RENAME,
-        next_copy_name: Optional[Callable[[], str]] = None,
+        publish_mode: str,
+        next_copy_name: Optional[Callable[[], str]],
     ) -> None:
         self._dir_fd = dir_fd
         self._final_name = final_name
@@ -835,7 +846,7 @@ class _SecureDownloadTarget:
         self._next_copy_name = next_copy_name
         self._hard_links_supported = True
         self._inode_identity = True
-        self._reservation_stat: Optional[os.stat_result] = None
+        self._reservation_fd: Optional[int] = None
         self.path = path
         self._closed = False
         try:
@@ -888,6 +899,7 @@ class _SecureDownloadTarget:
                 self.fileobj.close()
         finally:
             try:
+                self._close_reservation()
                 os.close(self._utime_fd)
             finally:
                 os.close(self._dir_fd)
@@ -933,22 +945,12 @@ class _SecureDownloadTarget:
 
     def _keep_permissions_of_replaced_file(self) -> None:
         """
-        Give the download the permission bits of the regular file it replaces.
-
-        A path-based overwrite writes into the existing file and keeps its mode. The
-        rename here replaces the file instead, so the old mode is copied to keep that
-        behaviour. The set-user-ID, set-group-ID and sticky bits are not copied, and
-        neither is the owner: the file belongs to this process, as any file it creates
-        does. Other hard links to the old file keep the old content.
+        Give the download the permission bits of the regular file it replaces. A
+        path-based overwrite writes into the existing file and keeps its mode; the rename
+        here replaces the file, so the mode is copied. Other hard links to the old file
+        keep the old content.
         """
-        if sys.platform == "win32":
-            raise EnvironmentError("This function can only be executed on POSIX systems.")
-        try:
-            old_stat = os.stat(self._final_name, dir_fd=self._dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-        if stat.S_ISREG(old_stat.st_mode):
-            os.fchmod(self._utime_fd, stat.S_IMODE(old_stat.st_mode) & 0o777)
+        _copy_permissions_of_entry(self._dir_fd, self._final_name, self._utime_fd)
 
     def _claim_final_name(self) -> None:
         """
@@ -965,11 +967,9 @@ class _SecureDownloadTarget:
                 follow_symlinks=False,
             )
             return
-        reservation_fd = _create_file_exclusive_at(self._dir_fd, self._final_name, 0o600)
-        try:
-            self._reservation_stat = os.fstat(reservation_fd)
-        finally:
-            os.close(reservation_fd)
+        # The descriptor stays open until the publish ends, so the reservation's inode
+        # cannot be freed and reused by a file someone else creates at the name.
+        self._reservation_fd = _create_file_exclusive_at(self._dir_fd, self._final_name, 0o600)
 
     def _publish_without_replacing(self) -> bool:
         """Publish under a final name that no other entry had when it was claimed."""
@@ -1008,6 +1008,8 @@ class _SecureDownloadTarget:
             except BaseException:
                 self._remove_empty_reservation()
                 raise
+            finally:
+                self._close_reservation()
             return True
 
         try:
@@ -1022,14 +1024,17 @@ class _SecureDownloadTarget:
 
     def _remove_empty_reservation(self) -> None:
         """Remove the final-name reservation after a failed rename, if it is still ours."""
-        if self._reservation_stat is None:
+        if self._reservation_fd is None:
             return
-        try:
-            entry_stat = os.stat(self._final_name, dir_fd=self._dir_fd, follow_symlinks=False)
-        except OSError:
-            return
-        if _stat_matches(entry_stat, self._reservation_stat, self._inode_identity):
+        if _entry_matches_open_file(
+            self._dir_fd, self._final_name, self._reservation_fd, self._inode_identity
+        ):
             self._unlink_quietly(self._dir_fd, self._final_name)
+
+    def _close_reservation(self) -> None:
+        if self._reservation_fd is not None:
+            os.close(self._reservation_fd)
+            self._reservation_fd = None
 
     def abort(self) -> None:
         """Remove the entry this download created, if it is still the same file."""
@@ -1061,19 +1066,6 @@ def _entry_exists_at(dir_fd: int, name: str) -> bool:
     except FileNotFoundError:
         return False
     return True
-
-
-def _create_download_file_at(dir_fd: int, name: str) -> int:
-    """
-    Create ``name`` below ``dir_fd`` exclusively, never following a link there. The
-    umask applies to the mode, as it does for the path-based download.
-    """
-    return os.open(
-        name,
-        _DOWNLOAD_FILE_OPEN_FLAGS | os.O_CREAT | os.O_EXCL,
-        _OPEN_DEFAULT_CREATE_MODE,
-        dir_fd=dir_fd,
-    )
 
 
 def _open_secure_download_target(
@@ -1151,11 +1143,11 @@ def _open_secure_download_target(
             raise ValueError(
                 f"Unknown choice for file conflict resolution: {file_conflict_resolution}"
             )
-        write_name = _new_download_temp_name()
-        file_fd = _create_download_file_at(dir_fd, write_name)
+        write_name = _new_random_name(".deadline-download-")
+        file_fd = _create_file_exclusive_at(dir_fd, write_name)
     except OSError as e:
         os.close(dir_fd)
-        if e.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "ENXIO", -1)):
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENXIO):
             raise PathOutsideDirectoryError(
                 f"Refusing to write a download through a symbolic link: {local_file_path}"
             ) from e
@@ -1211,6 +1203,23 @@ def _create_file_exclusive_at(dir_fd: int, name: str, mode: int = _OPEN_DEFAULT_
     return os.open(
         name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW_OPEN_FLAGS, mode, dir_fd=dir_fd
     )
+
+
+def _copy_permissions_of_entry(dir_fd: int, name: str, file_fd: int) -> None:
+    """
+    If ``name`` below ``dir_fd`` is a regular file, give the file open at ``file_fd`` its
+    permission bits. The set-user-ID, set-group-ID and sticky bits are not copied, and
+    neither is the owner: the new file belongs to this process, as any file it creates
+    does. A link at the name is not followed.
+    """
+    if sys.platform == "win32":
+        raise EnvironmentError("This function can only be executed on POSIX systems.")
+    try:
+        old_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(old_stat.st_mode):
+        os.fchmod(file_fd, stat.S_IMODE(old_stat.st_mode) & 0o777)
 
 
 def _ensure_directory_no_untrusted_symlinks(

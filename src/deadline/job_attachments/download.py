@@ -533,14 +533,14 @@ def download_file(
     directory with owner uid 0 that no group, other or ACL entry can write. A process
     that runs as the job user writes by path, as before.
 
-    Raises:
-        PathOutsideDirectoryError: on the descriptor-relative branch, if the path has a
-            ``..`` component, passes through a link the job user could have planted, or
-            the temporary download entry was replaced before it was published.
 
     Returns a tuple of (size in bytes, filename) of the downloaded file.
     - The file size of 0 means that this file comes from a manifest version that does not provide file sizes.
     - The filename of None indicates that this file has been skipped or has not been downloaded.
+    Raises:
+        PathOutsideDirectoryError: on the descriptor-relative branch, if the path has a
+            ``..`` component, passes through a link the job user could have planted, or
+            the temporary download entry was replaced before it was published.
     """
     if not s3_client:
         s3_client = get_s3_client(session=session)
@@ -1269,7 +1269,7 @@ def _write_manifest_to_temp_file(  # pragma: posix-only
 
     The directory is opened with the no-untrusted-symlink discipline and the file is
     created relative to that descriptor with O_CREAT|O_EXCL|O_NOFOLLOW. A job user who
-    replaces the directory with a symlink cannot redirect this root write elsewhere.
+    replaces the directory with a symlink cannot redirect this write elsewhere.
     """
     dir_fd, _ = _open_directory_no_untrusted_symlinks(
         os.fspath(dir), os_user, os_group, create=False

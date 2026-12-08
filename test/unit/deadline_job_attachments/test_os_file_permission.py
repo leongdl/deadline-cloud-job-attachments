@@ -1,17 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """
-Security tests for the POSIX permission pass in os_file_permission.
+Tests for the POSIX permission pass (os_file_permission._set_fs_group_for_posix and the
+descriptor-relative helpers in _secure_fs).
 
-After an attachment sync, the worker agent runs this pass as root over the downloaded
-asset tree. A job user who can write inside that tree (its intended state) must not be
-able to make the pass follow a symbolic link and change ownership/permissions on a path
-OUTSIDE the asset root.
-
-The defect is a time-of-check/time-of-use race: stage 1 validates each file against
-the real tree (``_is_relative_to`` resolves symlinks), then the job user swaps a
-directory for a symlink, and the permission pass applies root chgrp/chmod through it.
-These tests cover both the per-component race below the root and the root/VFS
-anchor itself, which lives in the job-writable session directory.
+The worker agent runs this pass as root over an asset tree that the job user can write.
+The pass must change only files and directories inside the asset root, even when the
+tree changes while it runs. These tests change the tree at the points where a path-based
+pass would be redirected, and check that nothing outside the root changes.
 """
 
 import errno
@@ -460,6 +455,35 @@ class TestSetFsGroupForPosixSymlinkSafety:
             _open_directory_no_untrusted_symlinks(str(link), "ignored", None)
 
         assert stat.S_IMODE(os.lstat(victim_child).st_mode) == 0o600
+
+    def test_directory_path_uses_f_getpath_without_proc(self, tmp_path, monkeypatch):
+        """
+        Without /proc (macOS), the path of the opened directory comes from F_GETPATH, not
+        from the tracked path, which the job user may have changed since it was opened.
+        """
+        import fcntl
+
+        real = tmp_path / "real"
+        real.mkdir()
+        real_readlink = os.readlink
+
+        def no_proc(path, *args, **kwargs):
+            if str(path).startswith("/proc/self/fd/"):
+                raise FileNotFoundError(path)
+            return real_readlink(path, *args, **kwargs)
+
+        def fake_fcntl(fd, cmd, arg):
+            assert cmd == 4242
+            return os.fsencode(str(real)).ljust(len(arg), b"\0")
+
+        monkeypatch.setattr(os, "readlink", no_proc)
+        monkeypatch.setattr(fcntl, "F_GETPATH", 4242, raising=False)
+        monkeypatch.setattr(fcntl, "fcntl", fake_fcntl)
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert _secure_fs._directory_path_for_fd(fd, str(tmp_path / "swapped")) == str(real)
+        finally:
+            os.close(fd)
 
     def test_dot_dot_in_a_link_target_applies_to_the_directory_reached(
         self, trusted_temp_dir, monkeypatch

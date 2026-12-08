@@ -1411,7 +1411,7 @@ class TestVfsPidFileRobustness:
                 return_value=TEST_SUDO_PATH,
             ),
             patch.object(VFSProcessManager, "set_manifest_owner"),
-            patch.object(VFSProcessManager, "create_mount_point"),
+            patch.object(VFSProcessManager, "create_mount_point") as mock_create_mount_point,
             patch.object(VFSProcessManager, "find_vfs_launch_script", return_value="/bin/true"),
             patch.object(VFSProcessManager, "get_launch_environ", return_value={}),
             patch(f"{deadline.__package__}.job_attachments.vfs.subprocess.Popen") as mock_popen,
@@ -1420,6 +1420,10 @@ class TestVfsPidFileRobustness:
             mock_popen.return_value.pid = 12345
             manager.start(session_dir)
 
+        # The mount point is created with the job identity, so links are checked.
+        mock_create_mount_point.assert_called_once_with(mount_point, "test-user", None)
+        # The mount is also recorded outside the job-writable pid file.
+        assert VFSProcessManager._take_started_mounts(session_dir) == [mount_point]
         # Blank, malformed and out-of-session lines are dropped, as kill_process_at_mount
         # drops them.
         assert pid_file.read_text() == (
@@ -1803,6 +1807,88 @@ class TestVfsSubprocessTimeouts:
 
         assert [c.args[0] for c in mock_run.call_args_list] == [[m] for m in mounts]
         assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_kill_all_processes_shuts_down_its_own_mounts_before_pid_file_entries(
+        self, tmp_path: Path
+    ):
+        """
+        The job controls the pid file and can put entries first that use the whole
+        budget. A mount this process started must still be shut down.
+        """
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        own_mount = str(session_dir / "own")
+        VFSProcessManager._remember_started_mount(session_dir, own_mount)
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(
+            "".join(f"{session_dir / f'junk{i}'}:{i}:x\n" for i in range(10))
+        )
+        clock = {"now": 1000.0}
+
+        def slow_shutdown(mount, user, session, mount_wait_seconds):
+            clock["now"] += mount_wait_seconds
+            return False
+
+        with (
+            patch(
+                f"{deadline.__package__}.job_attachments.vfs.time.monotonic",
+                side_effect=lambda: clock["now"],
+            ),
+            patch.object(
+                VFSProcessManager, "shutdown_libfuse_mount", side_effect=slow_shutdown
+            ) as mock_shutdown,
+        ):
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+
+        shut_down = [c.args[0] for c in mock_shutdown.call_args_list]
+        assert shut_down[0] == own_mount
+        assert VFSProcessManager._take_started_mounts(session_dir) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_kill_all_processes_shuts_down_its_own_mounts_without_a_pid_file(self, tmp_path: Path):
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        own_mount = str(session_dir / "own")
+        VFSProcessManager._remember_started_mount(session_dir, own_mount)
+        # The job replaced the pid file with a link, which the reader refuses.
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).symlink_to(tmp_path / "elsewhere")
+
+        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+
+        assert [c.args[0] for c in mock_shutdown.call_args_list] == [own_mount]
+        assert not (session_dir / DEADLINE_VFS_PID_FILE_NAME).is_symlink()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_pid_file_entry_that_resolves_outside_the_session_is_ignored(self, tmp_path: Path):
+        """findmnt and fusermount3 follow links, so the resolved path must stay inside."""
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (session_dir / "link").symlink_to(outside, target_is_directory=True)
+        inside = str(session_dir / "inside")
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(
+            f"{session_dir / 'link'}:1:x\n{session_dir / 'link' / 'sub'}:2:x\n{inside}:3:x\n"
+        )
+
+        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+
+        assert [c.args[0] for c in mock_shutdown.call_args_list] == [inside]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_kill_all_processes_returns_on_windows(self, tmp_path: Path, monkeypatch):
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        (session_dir / DEADLINE_VFS_PID_FILE_NAME).write_text(f"{session_dir / 'm'}:1:x\n")
+        monkeypatch.setattr(vfs_module._sys, "platform", "win32")
+
+        with patch.object(VFSProcessManager, "shutdown_libfuse_mount") as mock_shutdown:
+            VFSProcessManager.kill_all_processes(session_dir, os_user="test-user")
+
+        mock_shutdown.assert_not_called()
+        assert (session_dir / DEADLINE_VFS_PID_FILE_NAME).exists()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
     def test_kill_all_processes_stops_when_the_total_budget_is_spent(self, tmp_path: Path):

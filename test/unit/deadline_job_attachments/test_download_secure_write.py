@@ -1235,7 +1235,7 @@ class TestSecureWriteGate:
             ("rel", "a/../f.txt", Path("rel") / "a" / ".." / "f.txt"),
         ],
     )
-    def test_same_user_download_returns_the_path_mainline_returned(
+    def test_same_user_download_returns_the_joined_path(
         self, tmp_path, monkeypatch, local_dir, rel_path, expected
     ):
         """Without a privilege boundary the returned path is not made absolute or normalized."""
@@ -1324,14 +1324,15 @@ class TestOverwriteKeepsPermissions:
         download_dir.mkdir()
         dest = download_dir / "frame.txt"
         dest.write_text("old\n")
-        os.chmod(dest, 0o640)
+        os.chmod(dest, stat.S_IRUSR | stat.S_IWUSR)
 
         _run_download_file(
             download_dir, "frame.txt", _FakeTransferManager(), FileConflictResolution.OVERWRITE
         )
 
         assert dest.read_bytes() == PAYLOAD
-        assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o640
+        # Not the 0o644 a new file would get from the usual umask.
+        assert stat.S_IMODE(os.lstat(dest).st_mode) == stat.S_IRUSR | stat.S_IWUSR
 
     def test_overwrite_does_not_copy_set_id_bits(self, tmp_path):
         download_dir = tmp_path / "assets"

@@ -90,9 +90,9 @@ def _set_fs_group_for_posix(  # pragma: posix-only
     # this process can change files that the job user cannot.
     refuse_hard_links = _has_privilege_boundary(fs_permission_settings.os_user, os_group)
 
-    # The asset root is opened as a directory with the same no-untrusted-symlink
-    # discipline as the paths below it. Its parent is job-writable in the worker's
-    # session directory, so a plain open could be redirected to an outside directory.
+    # The asset root is opened with the no-untrusted-symlink walk, and below it the pass
+    # follows no link at all. The root's parent is job-writable in the worker's session
+    # directory, so a plain open could be redirected to an outside directory.
     root_fd, _ = _open_directory_no_untrusted_symlinks(
         local_root, fs_permission_settings.os_user, os_group
     )
@@ -164,8 +164,7 @@ def _set_fs_permission_for_windows(
         # Prefixed rather than trusting the caller to have done it: the paths from
         # _download_files_parallel arrive prefixed, but _set_fs_group is also called with
         # plain paths (see the callers of _set_fs_group in download.py). The helper is
-        # idempotent, so this is a
-        # no-op for the already-prefixed ones. The unprefixed string is kept for the
+        # idempotent, so this is a no-op for the already-prefixed ones. The unprefixed string is kept for the
         # containment check and error message above, which are string comparisons.
         _change_permission_for_windows(
             str(_get_long_path_compatible_path(file_path_str)), os_user, file_mode

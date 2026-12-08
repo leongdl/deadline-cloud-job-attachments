@@ -145,8 +145,8 @@ class PathOutsideDirectoryError(JobAttachmentsError):
     """
     Exception thrown to signal that a given file path, especially ones that may contain
     "..", does not reside in the specified root path, or is not safe to use there: it passes
-    through a symbolic link the job user could have planted, or names a special file or a
-    file with more than one hard link.
+    through a symbolic link the job user could have planted, names a special file or a file
+    with more than one hard link, or names a job-writable file larger than its size limit.
     """
 
 
