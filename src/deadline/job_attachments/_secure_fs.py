@@ -35,6 +35,9 @@ from .models import FileConflictResolution
 
 _download_logger = logging.getLogger("deadline.job_attachments.download")
 
+
+# --- Constants ---
+
 # Flags for every open of a name the job user may control: never follow a link at the
 # name, never block on a FIFO, and never leak the descriptor to a child process. The
 # getattr defaults only let the module import on Windows, where nothing here is called.
@@ -42,13 +45,45 @@ _NO_FOLLOW_OPEN_FLAGS = (
     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 )
 
-
 # The mode open() passes when it creates a file (0o666). The process umask narrows it,
 # so a file created with os.open and this mode gets the same permissions as one created
 # with open(). It is spelled out from stat constants so that its meaning is visible.
 _OPEN_DEFAULT_CREATE_MODE = (
     stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH
 )
+
+_MAX_SYMLINK_FOLLOWS = 40
+
+_PUBLISH_RENAME = "rename"
+"""Publish by renaming the temporary entry over the final name (OVERWRITE)."""
+
+_PUBLISH_LINK_SKIP = "link-skip"
+"""Publish under an absent final name; skip if it appeared during the download."""
+
+_PUBLISH_LINK_COPY = "link-copy"
+"""Publish under a free copy name; pick the next if it was taken."""
+
+_MAX_COPY_PUBLISH_ATTEMPTS = 100
+"""How many copy names a CREATE_COPY publish tries before it gives up."""
+
+_HARD_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EMLINK", None),
+    )
+    if code is not None
+)
+"""
+Errors from os.link that mean the file system has no hard links for this file. FAT32
+on Linux returns EPERM, and exFAT on macOS returns ENOTSUP.
+"""
+
+
+# --- The job identity and which directories it can change ---
 
 
 def _resolve_untrusted_identity(
@@ -94,6 +129,22 @@ def _resolve_untrusted_identity(
             complete = False
 
     return uid, gids, complete
+
+
+def _resolve_gid_for_group(os_group: str) -> int:
+    """
+    Resolve a POSIX group name to its gid. Raises LookupError, with the message
+    ``shutil.chown`` uses, if the group does not exist.
+    """
+    if sys.platform == "win32":
+        raise EnvironmentError("This function can only be executed on POSIX systems.")
+
+    import grp
+
+    try:
+        return grp.getgrnam(os_group).gr_gid
+    except KeyError as e:
+        raise LookupError(f"no such group: {os_group!r}") from e
 
 
 def _should_enforce_untrusted_paths(uid: Optional[int], identity_complete: bool = True) -> bool:
@@ -235,6 +286,9 @@ def _check_symlink_parent_is_trusted(
         )
 
 
+# --- The walker: open a directory without following an untrusted link ---
+
+
 def _reject_parent_references(path_str: str) -> None:
     """
     Refuse a path with a ``..`` component.
@@ -250,9 +304,6 @@ def _reject_parent_references(path_str: str) -> None:
         components = [part for component in components for part in component.split(separator)]
     if ".." in components:
         raise PathOutsideDirectoryError(f"The path must not contain a '..' component: {path_str}")
-
-
-_MAX_SYMLINK_FOLLOWS = 40
 
 
 def _directory_path_for_fd(fd: int, fallback: str) -> str:
@@ -503,20 +554,143 @@ def _open_directory_no_untrusted_symlinks(
         raise
 
 
-def _resolve_gid_for_group(os_group: str) -> int:
+# --- Operations on a name below an open directory ---
+
+
+def _new_random_name(prefix: str, suffix: str = "") -> str:
+    """A name that no other process can predict, for a new entry in a shared directory."""
+    return f"{prefix}{secrets.token_hex(8)}{suffix}"
+
+
+def _open_regular_file_at(
+    dir_fd: int,
+    name: str,
+    flags: int,
+    description: str,
+    mode: int = 0o600,
+) -> Tuple[int, os.stat_result]:
     """
-    Resolve a POSIX group name to its gid. Raises LookupError, with the message
-    ``shutil.chown`` uses, if the group does not exist.
+    Open ``name`` below ``dir_fd`` without following a link at the name or blocking on a
+    FIFO, and return the descriptor with its fstat.
+
+    Anything but a regular file with one link is refused with PathOutsideDirectoryError:
+    a hard link can alias a file outside the directory. ``mode`` applies only when
+    ``flags`` contains O_CREAT. The caller owns the returned descriptor.
+    """
+    fd = os.open(name, flags | _NO_FOLLOW_OPEN_FLAGS, mode, dir_fd=dir_fd)
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink > 1:
+            raise PathOutsideDirectoryError(
+                f"{description} is not a regular file with a single link: {name}"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, file_stat
+
+
+def _create_file_exclusive_at(dir_fd: int, name: str, mode: int = _OPEN_DEFAULT_CREATE_MODE) -> int:
+    """
+    Create ``name`` below ``dir_fd`` for writing and return its descriptor. Fails with
+    FileExistsError if any entry, a symbolic link included, already has the name, so a
+    planted link is never followed.
+    """
+    return os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW_OPEN_FLAGS, mode, dir_fd=dir_fd
+    )
+
+
+def _open_child_directory_no_follow(dir_fd: int, name: str, create: bool) -> int:
+    """
+    Open the directory ``name`` below ``dir_fd`` and return its descriptor, creating it
+    when ``create`` is set and it is missing. A symbolic link or any other non-directory
+    at the name is refused with PathOutsideDirectoryError, whoever owns the directory.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NO_FOLLOW_OPEN_FLAGS
+    while True:
+        try:
+            return os.open(name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(name, dir_fd=dir_fd)
+            except FileExistsError:
+                # Created by someone else since the open; open it again.
+                pass
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PathOutsideDirectoryError(
+                    f"Refusing to use '{name}': it is a symbolic link or not a directory."
+                ) from e
+            raise
+
+
+def _copy_permissions_of_entry(dir_fd: int, name: str, file_fd: int) -> None:
+    """
+    If ``name`` below ``dir_fd`` is a regular file, give the file open at ``file_fd`` its
+    permission bits. The set-user-ID, set-group-ID and sticky bits are not copied, and
+    neither is the owner: the new file belongs to this process, as any file it creates
+    does. A link at the name is not followed.
     """
     if sys.platform == "win32":
         raise EnvironmentError("This function can only be executed on POSIX systems.")
-
-    import grp
-
     try:
-        return grp.getgrnam(os_group).gr_gid
-    except KeyError as e:
-        raise LookupError(f"no such group: {os_group!r}") from e
+        old_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(old_stat.st_mode):
+        os.fchmod(file_fd, stat.S_IMODE(old_stat.st_mode) & 0o777)
+
+
+def _ensure_directory_no_untrusted_symlinks(
+    path: str,
+    os_user: Optional[str],
+    os_group: Optional[str],
+    mode_if_created: Optional[int] = None,
+) -> bool:
+    """
+    Create the directory ``path`` and any missing parents with the no-untrusted-symlink
+    walk, and return whether the last component was created. ``mode_if_created`` is set
+    on a newly created directory through its descriptor.
+    """
+    if sys.platform == "win32":
+        raise EnvironmentError("This function can only be executed on POSIX systems.")
+    dir_fd, created = _open_directory_no_untrusted_symlinks(path, os_user, os_group, create=True)
+    try:
+        if created and mode_if_created is not None:
+            os.fchmod(dir_fd, mode_if_created)
+    finally:
+        os.close(dir_fd)
+    return created
+
+
+def _set_group_and_mode_at(dir_fd: int, name: str, gid: int, mode: int, description: str) -> None:
+    """
+    Set the group and the mode of the regular file ``name`` below ``dir_fd`` through its
+    descriptor, refusing a link, a special file or a hard-linked file.
+    """
+    if sys.platform == "win32":
+        raise EnvironmentError("This function can only be executed on POSIX systems.")
+    fd, _ = _open_regular_file_at(dir_fd, name, os.O_RDONLY, description)
+    try:
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _entry_exists_at(dir_fd: int, name: str) -> bool:
+    """Whether any directory entry (a link included) named ``name`` is below ``dir_fd``."""
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+# --- The permission pass ---
 
 
 def _change_permission_for_posix_no_follow(
@@ -627,30 +801,7 @@ def _change_permission_for_posix_no_follow(
             os.close(current_fd)
 
 
-def _open_child_directory_no_follow(dir_fd: int, name: str, create: bool) -> int:
-    """
-    Open the directory ``name`` below ``dir_fd`` and return its descriptor, creating it
-    when ``create`` is set and it is missing. A symbolic link or any other non-directory
-    at the name is refused with PathOutsideDirectoryError, whoever owns the directory.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NO_FOLLOW_OPEN_FLAGS
-    while True:
-        try:
-            return os.open(name, flags, dir_fd=dir_fd)
-        except FileNotFoundError:
-            if not create:
-                raise
-            try:
-                os.mkdir(name, dir_fd=dir_fd)
-            except FileExistsError:
-                # Created by someone else since the open; open it again.
-                pass
-        except OSError as e:
-            if e.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise PathOutsideDirectoryError(
-                    f"Refusing to use '{name}': it is a symbolic link or not a directory."
-                ) from e
-            raise
+# --- The local manifest write ---
 
 
 def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, text: str) -> None:
@@ -708,36 +859,7 @@ def _replace_file_in_subdirectory(base_dir: str, subdirectory: str, name: str, t
         os.close(dir_fd)
 
 
-_PUBLISH_RENAME = "rename"
-"""Publish by renaming the temporary entry over the final name (OVERWRITE)."""
-_PUBLISH_LINK_SKIP = "link-skip"
-"""Publish under an absent final name; skip if it appeared during the download."""
-_PUBLISH_LINK_COPY = "link-copy"
-"""Publish under a free copy name; pick the next if it was taken."""
-
-_MAX_COPY_PUBLISH_ATTEMPTS = 100
-"""How many copy names a CREATE_COPY publish tries before it gives up."""
-
-_HARD_LINK_UNSUPPORTED_ERRNOS = frozenset(
-    code
-    for code in (
-        getattr(errno, "EPERM", None),
-        getattr(errno, "ENOTSUP", None),
-        getattr(errno, "EOPNOTSUPP", None),
-        getattr(errno, "ENOSYS", None),
-        getattr(errno, "EMLINK", None),
-    )
-    if code is not None
-)
-"""
-Errors from os.link that mean the file system has no hard links for this file. FAT32
-on Linux returns EPERM, and exFAT on macOS returns ENOTSUP.
-"""
-
-
-def _new_random_name(prefix: str, suffix: str = "") -> str:
-    """A name that no other process can predict, for a new entry in a shared directory."""
-    return f"{prefix}{secrets.token_hex(8)}{suffix}"
+# --- The download target ---
 
 
 def _has_stable_inode_identity(dir_fd: int, name: str, file_stat: os.stat_result) -> bool:
@@ -1059,15 +1181,6 @@ class _SecureDownloadTarget:
         )
 
 
-def _entry_exists_at(dir_fd: int, name: str) -> bool:
-    """Whether any directory entry (a link included) named ``name`` is below ``dir_fd``."""
-    try:
-        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
 def _open_secure_download_target(
     local_file_path: Path,
     file_conflict_resolution: Optional[FileConflictResolution],
@@ -1164,96 +1277,3 @@ def _open_secure_download_target(
     except BaseException:
         os.close(dir_fd)
         raise
-
-
-def _open_regular_file_at(
-    dir_fd: int,
-    name: str,
-    flags: int,
-    description: str,
-    mode: int = 0o600,
-) -> Tuple[int, os.stat_result]:
-    """
-    Open ``name`` below ``dir_fd`` without following a link at the name or blocking on a
-    FIFO, and return the descriptor with its fstat.
-
-    Anything but a regular file with one link is refused with PathOutsideDirectoryError:
-    a hard link can alias a file outside the directory. ``mode`` applies only when
-    ``flags`` contains O_CREAT. The caller owns the returned descriptor.
-    """
-    fd = os.open(name, flags | _NO_FOLLOW_OPEN_FLAGS, mode, dir_fd=dir_fd)
-    try:
-        file_stat = os.fstat(fd)
-        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink > 1:
-            raise PathOutsideDirectoryError(
-                f"{description} is not a regular file with a single link: {name}"
-            )
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd, file_stat
-
-
-def _create_file_exclusive_at(dir_fd: int, name: str, mode: int = _OPEN_DEFAULT_CREATE_MODE) -> int:
-    """
-    Create ``name`` below ``dir_fd`` for writing and return its descriptor. Fails with
-    FileExistsError if any entry, a symbolic link included, already has the name, so a
-    planted link is never followed.
-    """
-    return os.open(
-        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW_OPEN_FLAGS, mode, dir_fd=dir_fd
-    )
-
-
-def _copy_permissions_of_entry(dir_fd: int, name: str, file_fd: int) -> None:
-    """
-    If ``name`` below ``dir_fd`` is a regular file, give the file open at ``file_fd`` its
-    permission bits. The set-user-ID, set-group-ID and sticky bits are not copied, and
-    neither is the owner: the new file belongs to this process, as any file it creates
-    does. A link at the name is not followed.
-    """
-    if sys.platform == "win32":
-        raise EnvironmentError("This function can only be executed on POSIX systems.")
-    try:
-        old_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if stat.S_ISREG(old_stat.st_mode):
-        os.fchmod(file_fd, stat.S_IMODE(old_stat.st_mode) & 0o777)
-
-
-def _ensure_directory_no_untrusted_symlinks(
-    path: str,
-    os_user: Optional[str],
-    os_group: Optional[str],
-    mode_if_created: Optional[int] = None,
-) -> bool:
-    """
-    Create the directory ``path`` and any missing parents with the no-untrusted-symlink
-    walk, and return whether the last component was created. ``mode_if_created`` is set
-    on a newly created directory through its descriptor.
-    """
-    if sys.platform == "win32":
-        raise EnvironmentError("This function can only be executed on POSIX systems.")
-    dir_fd, created = _open_directory_no_untrusted_symlinks(path, os_user, os_group, create=True)
-    try:
-        if created and mode_if_created is not None:
-            os.fchmod(dir_fd, mode_if_created)
-    finally:
-        os.close(dir_fd)
-    return created
-
-
-def _set_group_and_mode_at(dir_fd: int, name: str, gid: int, mode: int, description: str) -> None:
-    """
-    Set the group and the mode of the regular file ``name`` below ``dir_fd`` through its
-    descriptor, refusing a link, a special file or a hard-linked file.
-    """
-    if sys.platform == "win32":
-        raise EnvironmentError("This function can only be executed on POSIX systems.")
-    fd, _ = _open_regular_file_at(dir_fd, name, os.O_RDONLY, description)
-    try:
-        os.fchown(fd, -1, gid)
-        os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
