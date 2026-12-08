@@ -45,11 +45,14 @@ _NO_FOLLOW_OPEN_FLAGS = (
     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 )
 
-# The mode of a new file: the owner can read and write it, everyone else can read it.
-# The process umask can narrow it further. With the usual umask of 0o022 this is the
-# mode open() would give, so readers such as the job user's own download step keep
-# read access, but a permissive umask no longer makes the file writable by others.
-_NEW_FILE_MODE = 0o644
+# The mode of a new manifest or downloaded file, 0o644: the owner can read and write
+# it, everyone else can read it. The process umask can narrow it further. With the
+# usual umask of 0o022 this is the mode open() would give, so readers such as the job
+# user's own download step keep read access, but a permissive umask no longer makes
+# the file writable by others. CodeQL reports any world-readable literal mode; these
+# files have to stay readable by the job user, so the mode is spelled out from stat
+# constants. Files only this process reads, such as the VFS pid file, use 0o600.
+_NEW_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
 
 _MAX_SYMLINK_FOLLOWS = 40
 

@@ -1959,6 +1959,23 @@ class TestVfsSubprocessTimeouts:
         assert os.path.abspath(session_dir) not in VFSProcessManager._started_mounts
 
     @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
+    def test_a_new_pid_file_is_readable_by_its_owner_only(self, tmp_path: Path):
+        if sys.platform == "win32":
+            pytest.skip("POSIX only")
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        session_fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY)
+        old_umask = os.umask(0o000)
+        try:
+            os.close(VFSProcessManager._open_pid_file_at(session_fd, os.O_RDWR | os.O_CREAT))
+        finally:
+            os.umask(old_umask)
+            os.close(session_fd)
+
+        pid_file = session_dir / DEADLINE_VFS_PID_FILE_NAME
+        assert stat.S_IMODE(os.stat(pid_file).st_mode) == 0o600
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="VFS doesn't currently support Windows")
     def test_pid_file_size_limit_counts_bytes(self, tmp_path: Path):
         """Two-byte UTF-8 characters must not let twice the limit through."""
         session_dir = tmp_path / "session"
